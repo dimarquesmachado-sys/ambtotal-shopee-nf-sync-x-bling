@@ -476,6 +476,38 @@ app.get('/:loja/interno/shopee-raw', resolverLoja, async (req, res) => {
   } catch (e) { return res.status(500).json({ ok: false, erro: String((e && e.message) || e) }); }
 });
 
+// 29/11 — NOTA DO VENDEDOR NO PEDIDO ("OK" nas observacoes). Pedido do dono: depois de tratar a NF de uma venda
+// cancelada pelo checkout (Mover-Pedidos), escrever na venda da Shopee "OK - NF 131189 cancelada - via Checkout Offline",
+// pra ele saber, olhando as canceladas no seller center, quais ja foram tratadas. O token da Shopee mora AQUI (um dono so),
+// entao a escrita passa por aqui.
+//   POST /:loja/interno/nota-pedido   corpo { sn, nota }   chave: header x-internal-key (ou ?k=)
+//   -> { ok, sn, anotada, ja_tinha }  ou  { ok:false, etapa, erro }
+// A Shopee guarda UMA nota por pedido e o set_note SUBSTITUI a que existe: a nota que ja estiver la e mantida e o OK
+// vai no fim. Ja tendo o mesmo texto, nao repete. Sem conseguir LER a nota atual, nao escreve (apagaria a do vendedor).
+const NOTA_MAX = 500;
+app.post('/:loja/interno/nota-pedido', resolverLoja, async (req, res) => {
+  if (!_shopeeAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida - use a INTERNAL_KEY ou a ADMIN_KEY DESTE servico' });
+  const corpo = req.body && typeof req.body === 'object' ? req.body : {};
+  const sn = String(corpo.sn || '').trim().toUpperCase();
+  const nota = String(corpo.nota == null ? '' : corpo.nota).replace(/\s+/g, ' ').trim();
+  if (!/^[A-Z0-9]{10,20}$/.test(sn)) return res.status(400).json({ ok: false, etapa: 'sem_numero', erro: 'passe { sn: <numero do pedido na Shopee> }' });
+  if (!nota || nota.length > 200) return res.status(400).json({ ok: false, etapa: 'sem_texto', erro: 'passe { nota } com ate 200 caracteres' });
+  try {
+    const rd = await shopee.shopeeApiCall(req.loja, '/api/v2/order/get_order_detail', 'GET', null,
+      `order_sn_list=${encodeURIComponent(sn)}&response_optional_fields=note`);
+    const lista = rd && rd.ok && rd.data && rd.data.response && Array.isArray(rd.data.response.order_list) ? rd.data.response.order_list : null;
+    const ped = lista ? lista.find((o) => o && String(o.order_sn || '').toUpperCase() === sn) : null;
+    if (!ped) return res.json({ ok: false, etapa: 'pedido', erro: rd && rd.ok ? 'a Shopee nao devolveu esse pedido' : 'a Shopee nao respondeu a leitura do pedido' + (rd && rd.data && rd.data.message ? ' (' + String(rd.data.message).slice(0, 120) + ')' : '') });
+    const atual = String(ped.note == null ? '' : ped.note).replace(/\s+/g, ' ').trim();
+    if (atual.includes(nota)) return res.json({ ok: true, sn, anotada: false, ja_tinha: true });
+    const nova = atual ? atual + ' | ' + nota : nota;
+    if (nova.length > NOTA_MAX) return res.json({ ok: false, etapa: 'nota_cheia', erro: 'a observacao do pedido na Shopee ja esta cheia - nao apaguei nada' });
+    const rs = await shopee.shopeeApiCall(req.loja, '/api/v2/order/set_note', 'POST', { order_sn: sn, note: nova }, null);
+    if (!rs || !rs.ok) return res.json({ ok: false, etapa: 'gravar', erro: 'a Shopee recusou a observacao' + (rs && rs.data && (rs.data.message || rs.data.error) ? ' (' + String(rs.data.message || rs.data.error).slice(0, 160) + ')' : '') });
+    return res.json({ ok: true, sn, anotada: true, ja_tinha: false });
+  } catch (e) { return res.json({ ok: false, etapa: 'erro', erro: 'nao consegui falar com a Shopee' }); }
+});
+
 // LISTA DE ESCROW LIBERADO no periodo — e a tela "Minha Renda / Pedidos Completos".
 // Serve pra conciliar: o que a Shopee liberou x o que a gente tem gravado.
 app.get('/:loja/interno/escrow-liberado', resolverLoja, async (req, res) => {
