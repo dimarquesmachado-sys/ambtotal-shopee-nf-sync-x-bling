@@ -899,21 +899,26 @@ const _cacheDevolucoesLoja = {};
 // 29/10: transporte de cada devolucao aberta (vem do get_return_detail), por loja: return_sn -> { upd, ... }
 const _cacheDetalheDevLoja = {};
 
-// v2.4.2 - DIAGNOSTICO DE CHAVE: nao revela segredo nenhum, so compara TAMANHOS.
+// v2.4.2 - DIAGNOSTICO DE CHAVE: nao revela segredo nenhum (o tamanho das chaves so pra quem acertou — 01/12).
 // Responde se a chave que chegou na URL bate com a INTERNAL_KEY ou a ADMIN_KEY
 // deste servico - mata na hora a duvida de "copiei errado / espaco / simbolo".
 // Uso: GET /interno/ping?k=CHAVE
+// 01/12 (varredura de seguranca): a rota e publica e devolvia o TAMANHO das duas chaves pra qualquer um — meio caminho
+// pra adivinhar. O tamanho da chave configurada so aparece agora pra quem mandou uma chave que BATE (essa pessoa ja a
+// conhece); pra quem errou, so o tamanho do que ELE mandou (o que basta pra ver espaco/simbolo cortado).
 app.get('/interno/ping', (req, res) => {
   const rec = String(req.query.k || '').trim();
   const ik = String(process.env.INTERNAL_KEY || '').trim();
   const ak = String(process.env.ADMIN_KEY || '').trim();
+  const bateI = !!ik && (rec === ik || rec.replace(/ /g, '+') === ik);
+  const bateA = !!ak && (rec === ak || rec.replace(/ /g, '+') === ak);
   res.json({
     ok: true,
     chave_recebida_tamanho: rec.length,
-    internal_key_configurada: !!ik, internal_key_tamanho: ik.length,
-    admin_key_configurada: !!ak, admin_key_tamanho: ak.length,
-    bate_internal: !!ik && (rec === ik || rec.replace(/ /g, '+') === ik),
-    bate_admin: !!ak && (rec === ak || rec.replace(/ /g, '+') === ak),
+    internal_key_configurada: !!ik, internal_key_tamanho: bateI ? ik.length : undefined,
+    admin_key_configurada: !!ak, admin_key_tamanho: bateA ? ak.length : undefined,
+    bate_internal: bateI,
+    bate_admin: bateA,
     dica: rec.length === 0 ? 'nenhuma chave chegou na URL - confira o ?k=' : null
   });
 });
