@@ -14,8 +14,11 @@ async function processarPedido(loja, orderSn, opts = {}) {
      fora do topo e a rota manual respondia pedido_bling_nao_encontrado MESMO com o
      numeroLoja preenchido. As rotas manuais passam janela funda (12 páginas, como o
      re-sync aprendeu); o CRON segue sem opts (pedido novo está no topo, e paginar
-     fundo a cada não-importado multiplicaria chamadas ao Bling). */
-  const pedidoBling = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: Number(opts.maxPaginas) || 1 });
+     fundo a cada não-importado multiplicaria chamadas ao Bling). 10/12: o topo NÃO basta — ver abaixo. */
+  let pedidoBling = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: Number(opts.maxPaginas) || 1 });
+  /* 10/12: fora do topo, o CRON procura na janela de datas do ciclo (ver criarBuscaPorJanela no bling-api.js) —
+     o pedido que esperava a NF ficava "nao encontrado" pra sempre. */
+  if (!pedidoBling && typeof opts.acharNaJanela === 'function') pedidoBling = await opts.acharNaJanela(orderSn);
   if (!pedidoBling) {
     return { order_sn: orderSn, loja: loja.key, status: 'pedido_bling_nao_encontrado' };
   }
@@ -105,6 +108,28 @@ async function processarPedido(loja, orderSn, opts = {}) {
   return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'sucesso' };
 }
 
+// 10/12 — janela de datas da busca do ciclo no Bling. O order_sn da Shopee comeca com AAMMDD do dia da compra (no fuso
+// da Shopee, ate 1 dia A FRENTE do Brasil: 261211JBBKANRE apareceu as 16:40 de 10/12 em SP). Vai do pedido mais antigo
+// - 2 dias ate amanha. As listas da Shopee cobrem 7 dias, entao data mais velha que 8 dias e lixo: fica em 8. Sem
+// nenhuma data legivel, os mesmos 8 dias.
+const DIA_MS = 864e5;
+function janelaDosPedidos(orderSns, agora = new Date()) {
+  const hoje = Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth(), agora.getUTCDate());
+  let menor = null;
+  for (const sn of orderSns || []) {
+    const m = /^(\d{2})(\d{2})(\d{2})/.exec(String(sn || '').trim());
+    if (!m) continue;
+    const mes = Number(m[2]), dia = Number(m[3]);
+    if (mes < 1 || mes > 12 || dia < 1 || dia > 31) continue;
+    const t = Date.UTC(2000 + Number(m[1]), mes - 1, dia);
+    if (t > hoje + DIA_MS) continue;   // data no futuro nao e data de compra
+    if (menor === null || t < menor) menor = t;
+  }
+  if (menor === null || menor < hoje - 8 * DIA_MS) menor = hoje - 8 * DIA_MS;
+  const iso = (t) => new Date(t).toISOString().slice(0, 10);
+  return { dataInicial: iso(menor - 2 * DIA_MS), dataFinal: iso(hoje + DIA_MS) };
+}
+
 // Ciclo de UMA loja.
 async function cicloLoja(loja, { dryRun = false } = {}) {
   const resultado = {
@@ -152,6 +177,8 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
     return resultado;
   }
 
+  const acharNaJanela = bling.criarBuscaPorJanela(loja, janelaDosPedidos(listaPedidos.map(p => p.order_sn)));
+
   for (const ped of listaPedidos) {
     const orderSn = ped.order_sn;
     resultado.processados++;
@@ -160,7 +187,7 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
         resultado.detalhes.push({ order_sn: orderSn, status: 'ja_sincronizado_recente' });
         continue;
       }
-      const r = await processarPedido(loja, orderSn);
+      const r = await processarPedido(loja, orderSn, { acharNaJanela });
       if (r.status === 'sucesso') {
         resultado.sucessos++;
       } else {
@@ -213,4 +240,4 @@ async function sincronizarPedido(lojaKey, orderSn, opts = {}) {
   return r;
 }
 
-module.exports = { cicloLoja, cicloTodasLojas, sincronizarPedido, processarPedido };
+module.exports = { cicloLoja, cicloTodasLojas, sincronizarPedido, processarPedido, janelaDosPedidos };
