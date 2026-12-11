@@ -929,7 +929,8 @@ app.get('/interno/ping', (req, res) => {
 // Uso normal: GET /:loja/interno/etiqueta?k=CHAVE&order_sn=XXXX      -> devolve o PDF
 // Diagnostico: &diag=1 -> devolve JSON com os passos (parameter/create/result/download)
 // Forcar tipo: &tipo=THERMAL_AIR_WAYBILL (padrao: o que a Shopee sugerir)
-// Modo rapido: &rapido=1 -> so tenta baixar o documento que ja existe (uso do ciclo, ~3s)
+// Modo rapido: &rapido=1 -> so tenta baixar o documento que ja existe (uso do ciclo, ~3s) — e, quando a Shopee diz que ele
+//   nunca foi gerado ("should print first"), gera UMA vez com espera curta e baixa (10/12/2026)
 app.get('/:loja/interno/etiqueta', resolverLoja, async (req, res) => {
   const chaveE = String(req.headers['x-internal-key'] || req.query.k || '').trim();
   const okE = [process.env.INTERNAL_KEY, process.env.ADMIN_KEY].filter(Boolean).map(s => String(s).trim());
