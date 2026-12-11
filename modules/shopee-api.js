@@ -644,8 +644,34 @@ async function _docCreate(loja, orderSn, tipo, pkg) {
   } catch (e) { return { erro: String(e.message || e).slice(0, 140), cru: null }; }
 }
 
+// a Shopee respondeu que o documento ainda nao foi gerado pro pacote (o envio organizado sem impressao)
+const _precisaGerar = (dl) => /shipping_document_should_print_first/.test(String((dl && dl.amostra) || ''));
+
+// 3b) manda gerar o documento, espera ficar READY (ate `voltas` x 1,5 s) e baixa → { conteudo, formato, arquivo, tipo, pkg } | null
+async function _gerarEBaixar(loja, orderSn, t, usarPkg, rotulo, passos, voltas) {
+  const cr = await _docCreate(loja, orderSn, t, usarPkg);
+  passos.push({ passo: 'create', tipo: rotulo, erro: cr.erro, itens: cr.itens, cru: cr.cru });
+
+  let pronto = false, ultimo = null;
+  for (let i = 0; i < voltas && !pronto; i++) {
+    await new Promise(r => setTimeout(r, ESPERA_DOC_MS));
+    const st = await _docStatus(loja, orderSn, t, usarPkg);
+    ultimo = st.status || st.erro;
+    const su = String(st.status || '').toUpperCase();
+    if (su === 'READY') pronto = true;
+    else if (su === 'FAILED') { passos.push({ passo: 'result', tipo: rotulo, status: su, cru: st.cru }); break; }
+  }
+  passos.push({ passo: 'result', tipo: rotulo, pronto, ultimo_status: ultimo });
+  if (!pronto) return null;
+  const dl = await _docDownload(loja, orderSn, t, usarPkg);
+  passos.push({ passo: 'download', tipo: rotulo, http: dl.http, bytes: dl.bytes, formato: dl.formato, arquivo: dl.arquivo, conteudo_bytes: dl.conteudo_bytes, motivo: dl.motivo, amostra: dl.amostra });
+  return dl.etiqueta ? { conteudo: dl.etiqueta.conteudo, formato: dl.etiqueta.formato, arquivo: dl.arquivo, tipo: t, pkg: usarPkg } : null;
+}
+const ESPERA_DOC_MS = Number(process.env.SHOPEE_ESPERA_DOC_MS) > 0 ? Number(process.env.SHOPEE_ESPERA_DOC_MS) : 1500;   /* (os testes encurtam) */
+
 async function etiquetaPedido(loja, orderSn, tipoForcado = null, rapido = false) {
   const passos = [];
+  let geradoNoRapido = false;   /* (o rapido gera no maximo UMA vez por chamada) */
 
   // 1) tipos aceitos por ESTE pedido
   let sugerido = null, selec = [];
@@ -673,27 +699,16 @@ async function etiquetaPedido(loja, orderSn, tipoForcado = null, rapido = false)
       const dl0 = await _docDownload(loja, orderSn, t, usarPkg);
       passos.push({ passo: 'download-direto', tipo: rotulo, http: dl0.http, bytes: dl0.bytes, formato: dl0.formato, arquivo: dl0.arquivo, conteudo_bytes: dl0.conteudo_bytes, motivo: dl0.motivo, amostra: dl0.amostra });
       if (dl0.etiqueta) return { conteudo: dl0.etiqueta.conteudo, formato: dl0.etiqueta.formato, arquivo: dl0.arquivo, tipo: t, pkg: usarPkg, passos, origem: 'ja_existia' };
-      if (rapido) continue;   // modo rapido (usado pelo ciclo): so tenta baixar o que ja existe, sem create/polling
+      /* modo rapido (usado pelo ciclo do checkout): so baixa o que ja existe, sem create/polling — MENOS quando a Shopee
+         diz que o documento nunca foi gerado (10/12/2026, AMB, pedido 7796: "logistics.shipping_document_should_print_first —
+         The package should print first", 6+ ciclos seguidos com o envio ja organizado). Sem gerar, nenhum ciclo baixava
+         nunca: o rapido gera UMA vez (o primeiro tipo que pedir), com espera curta, e baixa */
+      if (rapido && (geradoNoRapido || !_precisaGerar(dl0))) continue;
+      if (rapido) geradoNoRapido = true;
 
       // 3b) manda gerar e espera
-      const cr = await _docCreate(loja, orderSn, t, usarPkg);
-      passos.push({ passo: 'create', tipo: rotulo, erro: cr.erro, itens: cr.itens, cru: cr.cru });
-
-      let pronto = false, ultimo = null;
-      for (let i = 0; i < 8 && !pronto; i++) {
-        await new Promise(r => setTimeout(r, 1500));
-        const st = await _docStatus(loja, orderSn, t, usarPkg);
-        ultimo = st.status || st.erro;
-        const su = String(st.status || '').toUpperCase();
-        if (su === 'READY') pronto = true;
-        else if (su === 'FAILED') { passos.push({ passo: 'result', tipo: rotulo, status: su, cru: st.cru }); break; }
-      }
-      passos.push({ passo: 'result', tipo: rotulo, pronto, ultimo_status: ultimo });
-      if (pronto) {
-        const dl = await _docDownload(loja, orderSn, t, usarPkg);
-        passos.push({ passo: 'download', tipo: rotulo, http: dl.http, bytes: dl.bytes, formato: dl.formato, arquivo: dl.arquivo, conteudo_bytes: dl.conteudo_bytes, motivo: dl.motivo, amostra: dl.amostra });
-        if (dl.etiqueta) return { conteudo: dl.etiqueta.conteudo, formato: dl.etiqueta.formato, arquivo: dl.arquivo, tipo: t, pkg: usarPkg, passos, origem: 'gerada_agora' };
-      }
+      const g = await _gerarEBaixar(loja, orderSn, t, usarPkg, rotulo, passos, rapido ? 4 : 8);
+      if (g) return Object.assign(g, { passos, origem: 'gerada_agora' });
     }
   }
 
