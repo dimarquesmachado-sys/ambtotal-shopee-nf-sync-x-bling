@@ -138,6 +138,47 @@ async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
   return exato;
 }
 
+/* 10/12 — o CRON procurava cada pedido so nos 10 mais RECENTES do Bling (o numeroLoja acima e ignorado pela API).
+   Pedido que chega na 1a passada ainda sem NF fica pendente e, nas seguintes, ja saiu do topo: AMB 10/12, 11 pedidos
+   em "pedido_bling_nao_encontrado" a cada 10 min das 18:40 a 01:00 — o 7796 (261209EW6VAGM4) entre eles, e ele ESTA
+   no Bling (o checkout mostra). Sem o pedido do Bling o cron nunca sobe a NF nem organiza o envio.
+   Esta busca vale por UM ciclo: pagina a janela de datas so ate achar, e cada pagina lida serve a todos os pedidos
+   do ciclo (nao repagina por pedido). Casamento EXATO do numeroLoja, como acima. Erro do Bling SOBE (o ciclo registra
+   'erro' no pedido) e a pagina que falhou e relida no proximo pedido — nunca vira "nao encontrado" calado. */
+function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15 } = {}) {
+  const POR_PAGINA = 100;
+  const porNumero = new Map();
+  let lidas = 0;
+  let acabou = false;
+  return async function acharNaJanela(orderSn) {
+    const alvo = String(orderSn).trim();
+    while (!porNumero.has(alvo) && !acabou) {
+      const pagina = lidas + 1;
+      if (pagina > 1) await new Promise(r => setTimeout(r, 400));   // respiro do rate limit do Bling
+      const url = `${BLING_BASE}/pedidos/vendas?dataInicial=${dataInicial}&dataFinal=${dataFinal}&limite=${POR_PAGINA}&pagina=${pagina}`;
+      const response = await blingFetch(loja, url);
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal} erro: ${JSON.stringify(data)}`);
+      }
+      if (!data || !Array.isArray(data.data)) {
+        throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal}: resposta sem lista (pagina ${pagina})`);
+      }
+      lidas = pagina;
+      for (const p of data.data) {
+        const k = String((p && p.numeroLoja) || '').trim();
+        if (k && !porNumero.has(k)) porNumero.set(k, p);
+      }
+      if (data.data.length < POR_PAGINA) acabou = true;   // acabou a lista
+      else if (lidas >= maxPaginas) {
+        acabou = true;
+        console.log(`[bling-api][${loja.key}] janela ${dataInicial}..${dataFinal}: parou no teto de ${maxPaginas} paginas sem ler a lista inteira`);
+      }
+    }
+    return porNumero.get(alvo) || null;
+  };
+}
+
 async function buscarPedidoDetalhes(loja, pedidoId) {
   const url = `${BLING_BASE}/pedidos/vendas/${pedidoId}`;
   const response = await blingFetch(loja, url);
@@ -251,6 +292,7 @@ async function baixarXmlAutorizado(loja, nfeId) {
 module.exports = {
   BLING_BASE,
   buscarPedidoPorNumeroLoja,
+  criarBuscaPorJanela,
   buscarPedidoDetalhes,
   buscarNfPorPedido,
   buscarNfPorId,
