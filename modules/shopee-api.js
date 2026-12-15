@@ -37,6 +37,14 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4) {
       } catch (e) {
         throw new Error(`resposta nao-JSON: ${texto.slice(0, 120)}`);
       }
+      /* 15/12 (auditoria do Codex A252: "HTTP 503 pode registrar sucesso no envio da nota e na organização do envio") a
+         resposta HTTP de erro SEM o erro da Shopee no corpo (503 com `{}`, por exemplo) não é resposta: antes ela voltava
+         como JSON sem `error`, e quem chamava lia "deu certo". Agora é falha — 5xx e 429 tentam de novo como a rede. O erro
+         de negócio da Shopee (corpo com `error`) continua voltando pra quem chamou decidir, em qualquer status. */
+      const st = Number(resp.status) || 200;
+      if ((st < 200 || st > 299) && !(json && json.error)) {
+        throw new Error(`HTTP ${st} sem resposta da Shopee: ${texto.slice(0, 80)}`);
+      }
       if (tentativa > 1) console.log(`[fetchShopeeComRetry] sucesso na tentativa ${tentativa}`);
       return json;
     } catch (e) {
@@ -45,7 +53,8 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4) {
       const ehErroRede = msg.includes('Premature close') || msg.includes('ECONNRESET') ||
                          msg.includes('socket hang up') || msg.includes('network') ||
                          msg.includes('timeout') || msg.includes('ETIMEDOUT') ||
-                         msg.includes('resposta vazia') || msg.includes('EAI_AGAIN');
+                         msg.includes('resposta vazia') || msg.includes('EAI_AGAIN') ||
+                         /^HTTP (5\d\d|429) /.test(msg);   // (15/12, A252) indisponível ou limite: tenta de novo
       console.log(`[fetchShopeeComRetry] tentativa ${tentativa}/${maxTentativas} falhou: ${msg}`);
       if (!ehErroRede || tentativa === maxTentativas) {
         if (tentativa === maxTentativas) break;
@@ -334,6 +343,9 @@ async function uploadInvoice(loja, orderSn, xmlConteudo, chaveAcesso, numeroNf) 
   const data = await response.json();
   console.log(`[uploadInvoice][${loja.key}] resposta: HTTP ${response.status} | ${JSON.stringify(data)}`);
   if (data.error) throw new Error(`[${loja.key}] Shopee uploadInvoice erro: ${JSON.stringify(data)}`);
+  /* 15/12 (A252) HTTP de erro sem o erro da Shopee no corpo não é "NF enviada" */
+  const stU = Number(response.status) || 200;
+  if (stU < 200 || stU > 299) throw new Error(`[${loja.key}] Shopee uploadInvoice HTTP ${stU} sem resposta: ${JSON.stringify(data).slice(0, 120)}`);
   return data;
 }
 
@@ -372,49 +384,65 @@ async function getShippingParameter(loja, orderSn) {
 // - pronto=false e jaArranjado=false -> ainda nao esta pronto (tentar no proximo ciclo)
 // Checa prontidao de envio. Tenta o metodo de PACOTE (fulfillment_status +
 // is_shipment_arranged, recomendado pela FAQ 727) e, se nao der, cai pro
-// order_status. Robusto a erros: nunca lanca excecao - sempre retorna um objeto.
+// order_status. Nunca lanca excecao - sempre retorna um objeto.
+// 15/12 (auditoria do Codex A253 e A254) "NAO SEI" NAO E "PRONTO", E CANCELADO NAO E "ORGANIZADO":
+//   - a consulta que falha (rede, HTTP, erro da API, pedido que nao veio) devolvia `pronto: true` ("melhor tentar enviar do
+//     que travar") e o motor chamava ship_order sem conferir nada. Agora devolve `desconhecido: true`, `pronto: false`: o
+//     motor nao organiza e tenta de novo no proximo ciclo. O "campo nao suportado" que motivou o fallback antigo continua
+//     coberto: com erro da API, consulta de novo SO com order_status (sem package_list) e decide por ele;
+//   - cancelado ou em cancelamento (o pedido pode cancelar nos 30 s da validacao da NF) contava como "envio ja organizado"
+//     — o motor dava SUCESSO — ou, com o pacote ainda pronto, liberava o ship_order. Agora vem ANTES de tudo, como
+//     `impedido: true`: nada de organizar, e o motor registra o impedimento.
+const STATUS_IMPEDIDO = ['IN_CANCEL', 'CANCELLED'];
+async function _consultarPedidoEnvio(loja, orderSn, campos) {
+  const apiPath = `/api/v2/order/get_order_detail`;
+  const tokens = await getValidShopeeToken(loja);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const partnerId = parseInt(loja.shopee.partnerId);
+  const sign = generateSign(loja, apiPath, timestamp, tokens.access_token, tokens.shop_id);
+  const queryParams = [
+    `partner_id=${partnerId}`,
+    `timestamp=${timestamp}`,
+    `access_token=${tokens.access_token}`,
+    `shop_id=${tokens.shop_id}`,
+    `sign=${sign}`,
+    `order_sn_list=${orderSn}`,
+    `response_optional_fields=${campos}`
+  ].join('&');
+  return fetchShopeeComRetry(`${SHOPEE_BASE}${apiPath}?${queryParams}`);
+}
 async function checarProntidaoEnvio(loja, orderSn) {
+  const naoSei = (status) => ({ pronto: false, jaArranjado: false, desconhecido: true, status });
   let data;
   try {
-    const apiPath = `/api/v2/order/get_order_detail`;
-    const tokens = await getValidShopeeToken(loja);
-    const timestamp = Math.floor(Date.now() / 1000);
-    const partnerId = parseInt(loja.shopee.partnerId);
-    const sign = generateSign(loja, apiPath, timestamp, tokens.access_token, tokens.shop_id);
-
-    const queryParams = [
-      `partner_id=${partnerId}`,
-      `timestamp=${timestamp}`,
-      `access_token=${tokens.access_token}`,
-      `shop_id=${tokens.shop_id}`,
-      `sign=${sign}`,
-      `order_sn_list=${orderSn}`,
-      `response_optional_fields=order_status,package_list`
-    ].join('&');
-
-    const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
-    data = await fetchShopeeComRetry(url);
+    data = await _consultarPedidoEnvio(loja, orderSn, 'order_status,package_list');
   } catch (e) {
-    // Erro de rede/parse: NAO bloqueia o envio. Marca como pronto pelo fallback
-    // (o proprio ship_order tem tratamento gracioso se nao estiver pronto).
-    console.log(`[checarProntidao][${loja.key}] erro de rede ao checar (${e.message}), seguindo p/ ship_order`);
-    return { pronto: true, jaArranjado: false, status: 'check_rede_falhou' };
+    console.log(`[checarProntidao][${loja.key}] erro ao checar (${e.message}): nao organiza agora, tenta no proximo ciclo`);
+    return naoSei('check_rede_falhou');
   }
 
-  if (data.error) {
-    // A API respondeu com erro (ex: campo nao suportado). Loga e SEGUE pro envio
-    // pelo fallback - melhor tentar enviar do que travar o pedido.
-    console.log(`[checarProntidao][${loja.key}] API retornou erro (${JSON.stringify(data).slice(0,200)}), seguindo p/ ship_order`);
-    return { pronto: true, jaArranjado: false, status: 'check_api_erro' };
+  if (data && data.error) {
+    // A API respondeu com erro (ex: campo nao suportado): consulta de novo so com o order_status
+    console.log(`[checarProntidao][${loja.key}] API retornou erro (${JSON.stringify(data).slice(0,200)}), consultando so o order_status`);
+    try { data = await _consultarPedidoEnvio(loja, orderSn, 'order_status'); }
+    catch (e) { return naoSei('check_rede_falhou'); }
+    if (!data || data.error) return naoSei('check_api_erro');
   }
 
-  const pedido = data.response?.order_list?.[0];
-  const orderStatus = pedido?.order_status;
-  const pkg = pedido?.package_list?.[0] || {};
+  const pedido = data && data.response && Array.isArray(data.response.order_list)
+    ? data.response.order_list.find(o => o && o.order_sn === orderSn) || null : null;
+  if (!pedido || typeof pedido.order_status !== 'string' || !pedido.order_status) return naoSei('check_sem_pedido');
+  const orderStatus = pedido.order_status;
+  const pkg = (pedido.package_list && pedido.package_list[0]) || {};
   const fulfillment = pkg.fulfillment_status;
   const arranjado = pkg.is_shipment_arranged;
 
   console.log(`[checarProntidao][${loja.key}] order=${orderSn} order_status=${orderStatus} fulfillment_status=${fulfillment} is_shipment_arranged=${arranjado}`);
+
+  // 0) cancelado ou em cancelamento: nunca organiza, e nao e "ja organizado"
+  if (STATUS_IMPEDIDO.includes(orderStatus)) {
+    return { pronto: false, jaArranjado: false, impedido: true, status: orderStatus };
+  }
 
   // 1) Metodo preciso (pacote), se a API trouxe os campos
   if (typeof fulfillment === 'string' || typeof arranjado === 'boolean') {
@@ -436,7 +464,7 @@ async function checarProntidaoEnvio(loja, orderSn) {
   if (orderStatus === 'READY_TO_SHIP') {
     return { pronto: true, jaArranjado: false, status: orderStatus };
   }
-  if (['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED', 'IN_CANCEL', 'CANCELLED'].includes(orderStatus)) {
+  if (['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED'].includes(orderStatus)) {
     return { pronto: false, jaArranjado: true, status: orderStatus };
   }
   return { pronto: false, jaArranjado: false, status: orderStatus };
