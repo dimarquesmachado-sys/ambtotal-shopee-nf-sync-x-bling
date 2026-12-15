@@ -68,10 +68,16 @@ async function processarPedido(loja, orderSn, opts = {}) {
   try {
     prontidao = await shopee.checarProntidaoEnvio(loja, orderSn);
   } catch (e) {
-    console.log(`[sync-engine][${loja.key}] erro ao checar prontidao ${orderSn}: ${e.message} - seguindo p/ envio`);
-    // Erro inesperado no check: melhor TENTAR enviar (ship_order tem tratamento
-    // gracioso) do que travar o pedido indefinidamente.
-    prontidao = { pronto: true, jaArranjado: false, status: 'check_erro' };
+    /* 15/12 (auditoria do Codex A253) erro no check e "nao sei", nao "pronto": nao organiza agora — o proximo ciclo tenta
+       de novo (antes: pronto=true e ship_order sem conferir nada) */
+    console.log(`[sync-engine][${loja.key}] erro ao checar prontidao ${orderSn}: ${e.message} - tenta no proximo ciclo`);
+    prontidao = { pronto: false, jaArranjado: false, desconhecido: true, status: 'check_erro' };
+  }
+
+  if (prontidao.impedido) {
+    /* 15/12 (A254) cancelado ou em cancelamento — antes contava como "ja organizado" e virava SUCESSO */
+    console.log(`[sync-engine][${loja.key}] ${orderSn} cancelado/em cancelamento (status=${prontidao.status}): nao organiza`);
+    return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'impedido_cancelamento', order_status: prontidao.status };
   }
 
   if (prontidao.jaArranjado) {
