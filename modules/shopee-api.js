@@ -624,8 +624,8 @@ function _zipArquivos(buf) {
 
 function _extraiEtiqueta(buf) {
   if (!buf || buf.length < 20) return { erro: 'resposta vazia/curta' };
-  if (_pdfInteiro(buf)) return { formato: 'pdf', conteudo: buf };
-  if (_zplInteiro(buf)) return { formato: 'zpl', conteudo: buf };
+  /* Codex #39: o ZIP vem ANTES — um ZIP "stored" com o ZPL lá dentro também tem ^XA...^XZ no corpo e seria entregue inteiro
+     (o contêiner, não a etiqueta) */
   if (buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04) {   // ZIP "PK\x03\x04"
     let arqs;
     try { arqs = _zipArquivos(buf); } catch (e) { return { erro: 'zip nao abriu inteiro (' + String(e.message || e).slice(0, 100) + ')' }; }
@@ -635,6 +635,8 @@ function _extraiEtiqueta(buf) {
     }
     return { erro: 'zip sem etiqueta inteira (' + arqs.map(a => a.nome + ' ' + a.conteudo.length + 'b').join(', ').slice(0, 160) + ')' };
   }
+  if (_pdfInteiro(buf)) return { formato: 'pdf', conteudo: buf };
+  if (_zplInteiro(buf)) return { formato: 'zpl', conteudo: buf };
   const t = buf.slice(0, 8000).toString('latin1');
   if (t.indexOf('^XA') >= 0 || t.indexOf('~DG') >= 0) return { erro: 'ZPL cortado (etiqueta sem o ^XZ do fim)' };
   if (buf.slice(0, 5).toString('latin1') === '%PDF-') return { erro: 'PDF cortado (sem o %%EOF do fim)' };

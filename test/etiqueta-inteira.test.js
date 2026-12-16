@@ -87,6 +87,11 @@ function zipStreaming(arqs) {
     novo.writeUInt32LE(cd2, novo.length - 22 + 16);
     novo.writeUInt32LE((zlib.crc32(pedaco) >>> 0), cd2 + 16); novo.writeUInt32LE(corte.length, cd2 + 20); novo.writeUInt32LE(pedaco.length, cd2 + 24);
     ok(_zplLike(pedaco) && !X(novo).formato, 'Codex A260: fluxo comprimido interrompido não vira etiqueta (mesmo com o diretório conferindo com o pedaço)'); }
+  { /* Codex #39: ZIP "stored" (sem compressão) com o ZPL dentro e um campo extra grande — o corpo tem ^XA...^XZ, mas é o
+       contêiner: sai a etiqueta de dentro, não o ZIP */
+    const z = new AdmZip(); z.addFile('label.txt', Buffer.from(ZPL)); const e0 = z.getEntries()[0]; e0.header.method = 0; e0.extra = Buffer.alloc(9004, 0x20);
+    const b = z.toBuffer(); const r2 = X(b);
+    ok(b.toString('latin1').indexOf('^XA') >= 0 && r2.formato === 'zpl' && r2.conteudo.toString() === ZPL, 'Codex #39: o ZIP com o ZPL guardado sem compressão sai como a etiqueta de dentro (' + (r2.conteudo ? r2.conteudo.length : r2.erro) + ' bytes)'); }
   { const z = new AdmZip(); z.addFile('label.pdf', PDF); ok(X(z.toBuffer()).formato === 'pdf', 'o ZIP comum (adm-zip) com PDF inteiro segue'); }
 
   /* o download inteiro: o HTTP decide */
