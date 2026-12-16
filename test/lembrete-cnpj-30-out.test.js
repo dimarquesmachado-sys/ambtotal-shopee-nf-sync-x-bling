@@ -123,7 +123,8 @@ const src = fs.readFileSync(
 // funcao, onde a variavel nao existe: `/fbs/ext/estado` devolveria HTTP 500
 // pra quem nao tem ZIP ainda.
 {
-  ok(/aviso_prazo: avisoPrazoCnpj\(loja\), precisa: false/.test(src),
+  /* 16/12/2026: o estadoAtual monta a base com o aviso (vale com e sem ZIP em disco — Codex A246) */
+  ok(/function estadoAtual\(loja\) \{[\s\S]{0,200}aviso_prazo: avisoPrazoCnpj\(loja\)/.test(src),
      '⚠️ `estadoAtual` CALCULA o aviso (nao usa variavel de outra funcao)');
 }
 

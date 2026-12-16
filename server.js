@@ -119,12 +119,17 @@ app.get('/:loja/fbs/pendentes', resolverLoja, (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   let nomes = [];
   try { nomes = require('fs').readdirSync(fbsNf.NF_DIR); } catch (e) {}
-  const meus = nomes.filter(n => n.startsWith(req.loja.key + '-') && /\.zip$/.test(n)).map(n => {
+  /* 16/12/2026: os lotes são imutáveis e os últimos de cada sentido ficam em disco (a extensão ainda confirma o que baixou) —
+     o painel mostra só o lote VIGENTE de cada sentido (o que tem as pendentes), não os anteriores. */
+  const vigentes = new Set([fbsNf.lotesDe(req.loja.key, 'saida')[0], fbsNf.lotesDe(req.loja.key, 'entrada')[0]].filter(Boolean));
+  const meus = nomes.filter(n => vigentes.has(n)).map(n => {
     let st = null; try { st = require('fs').statSync(require('path').join(fbsNf.NF_DIR, n)); } catch (e) {}
     const tipo = /-entrada-/.test(n) ? 'entrada' : (/-saida-/.test(n) ? 'saida' : '?');
     return { arquivo: n, tipo, bytes: st ? st.size : 0, em: st ? st.mtime.toISOString() : null, chaves: fbsNf.chavesDoZip(n).length };
   }).sort((a, b) => (b.em || '').localeCompare(a.em || ''));
-  const imp = fbsNf.lerImportadas(req.loja.key);
+  /* 16/12/2026 (Codex A239): registro ilegível é erro dito, não "nada importado" */
+  let imp;
+  try { imp = fbsNf.lerImportadas(req.loja.key); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
   // ⚠️ b-av5 (Codex): O PAINEL NAO PASSA PELA ROTINA.
   //
   // Abrir /fbs/painel chama `listar()`, que bate em /fbs/pendentes — e
@@ -134,7 +139,8 @@ app.get('/:loja/fbs/pendentes', resolverLoja, (req, res) => {
   //
   // 📌 E esse e o uso mais comum: o cron ja deixou o ZIP pronto, o dono
   // so abre e baixa. O aviso tem que estar AQUI.
-  res.json({ ok: true, loja: req.loja.key, aviso_prazo: fbsNf.avisoPrazoCnpj(req.loja), arquivos: meus, importadas: { saida: imp.saida.length, entrada: imp.entrada.length, quando: imp.quando } });
+  const rodada = fbsNf.lerRodada(req.loja.key);
+  res.json({ ok: true, loja: req.loja.key, aviso_prazo: fbsNf.avisoPrazoCnpj(req.loja), rodada, alerta: fbsNf.alertaDaRodada(rodada), arquivos: meus, importadas: { saida: imp.saida.length, entrada: imp.entrada.length, quando: imp.quando } });
 });
 
 // Baixa o conteúdo de um ZIP salvo (a extensão pega este binário e sobe no Bling).
@@ -156,10 +162,11 @@ app.get('/:loja/fbs/confirmar/:arquivo', resolverLoja, (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   const nome = String(req.params.arquivo || '');
   if (!nome.startsWith(req.loja.key + '-') || nome.includes('/') || nome.includes('..')) return res.status(400).json({ ok: false, erro: 'nome invalido' });
-  const tipo = /-entrada-/.test(nome) ? 'entrada' : 'saida';
-  const chaves = fbsNf.chavesDoZip(nome);
-  const r = fbsNf.marcarImportadas(req.loja.key, tipo, chaves);
-  res.json({ ok: true, loja: req.loja.key, arquivo: nome, tipo, chaves: chaves.length, marcadas: r });
+  /* 16/12/2026 (Codex A237/A239/A240): baixa só no que aquele lote tem; expirado/ilegível = 409; registro que não grava = 500 */
+  let c;
+  try { c = fbsNf.confirmarLote(req.loja.key, nome); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
+  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo: nome, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, erro: c.erro });
+  res.json({ ok: true, loja: req.loja.key, arquivo: nome, tipo: c.tipo, chaves: c.chaves, marcadas: c.marcadas });
 });
 
 // Rota "estado" no dialeto da extensão do Magalu. IMPORTANTE: NÃO busca na
@@ -184,6 +191,9 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
       novas_saida: st.novas_saida,
       novas_entrada: st.novas_entrada,
       importadas: st.importadas || null,
+      /* 16/12/2026 (Codex A240/A246): a falha da última rodada e o lote ilegível — a extensão mostra mesmo com zero novas */
+      alerta: st.alerta || null,
+      rodada: st.rodada || null,
       url_zip_saida: nomeSaida ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeSaida) + '?k=' + kq) : null,
       url_zip_entrada: nomeEntrada ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeEntrada) + '?k=' + kq) : null,
       motivo: st.motivo
@@ -192,8 +202,8 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
 });
 
 // A extensão chama isto UMA VEZ ao abrir, pra buscar o que há de novo na
-// Shopee antes de ler o estado. Gera/atualiza o ZIP -atual (nome fixo,
-// sobrescreve — não acumula). Depois a extensão chama ext/estado (que só lê).
+// Shopee antes de ler o estado. Publica um LOTE novo (imutável, com a versão no
+// nome) quando há nota nova. Depois a extensão chama ext/estado (que só lê).
 app.get('/:loja/fbs/ext/buscar', resolverLoja, async (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   try {
@@ -201,7 +211,7 @@ app.get('/:loja/fbs/ext/buscar', resolverLoja, async (req, res) => {
     /* Codex #18: a extensão perdia sem_documento e o motivo quando a rotina saía calma —
        do outro lado aparecia só 'precisa: false', sem explicar por quê. */
     // ⚠️ b-av3: idem — o aviso de 30/10 tambem chega na extensao por aqui.
-    res.json({ ok: true, empresa: req.loja.key, aviso_prazo: r.aviso_prazo || null, resultado: { precisa: r.novas ? (r.novas.saida + r.novas.entrada) > 0 : false, novas: r.novas, emitente: r.emitente, periodo: r.periodo, sem_documento: r.sem_documento || undefined, sem_full: r.sem_full || undefined, motivo: r.motivo } });
+    res.json({ ok: true, empresa: req.loja.key, aviso_prazo: r.aviso_prazo || null, alerta: r.alerta || null, rodada: r.rodada || null, resultado: { precisa: r.novas ? (r.novas.saida + r.novas.entrada) > 0 : false, novas: r.novas, emitente: r.emitente, periodo: r.periodo, sem_documento: r.sem_documento || undefined, sem_full: r.sem_full || undefined, motivo: r.motivo } });
   } catch (e) { res.status(500).json({ ok: false, erro: String(e.message || e) }); }
 });
 
@@ -210,10 +220,12 @@ app.get('/:loja/fbs/ext/registrar', resolverLoja, (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   const arquivo = String(req.query.arquivo || '');
   if (!arquivo.startsWith(req.loja.key + '-') || arquivo.includes('/') || arquivo.includes('..')) return res.status(400).json({ ok: false, erro: 'arquivo invalido' });
-  const tipo = /-entrada-/.test(arquivo) ? 'entrada' : 'saida';
-  const chaves = fbsNf.chavesDoZip(arquivo);
-  const r = fbsNf.marcarImportadas(req.loja.key, tipo, chaves);
-  res.json({ ok: true, arquivo, tipo, marcadas: r });
+  /* 16/12/2026 (Codex A237/A239/A240): o mesmo da confirmação — o lote é imutável, então a baixa é só do que a extensão baixou;
+     lote expirado/ilegível = 409 (a extensão avisa que o lote volta na próxima checagem); registro que não grava = 500 */
+  let c;
+  try { c = fbsNf.confirmarLote(req.loja.key, arquivo); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
+  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, erro: c.erro });
+  res.json({ ok: true, arquivo, tipo: c.tipo, marcadas: c.marcadas });
 });
 
 // RAIO-X (06/09): confere no Bling, chave a chave, as notas que este servidor
@@ -271,6 +283,8 @@ async function rodar(){
 }
 async function listar(){
   try{ const r=await fetch('/'+LOJA+'/fbs/pendentes?k='+K); const j=await r.json();
+    /* Codex #38: a resposta de erro (registro ilegível, por ex.) não é "nada pronto" — mostra o erro e não mexe nas faixas */
+    if(!r.ok || !j.ok){ document.getElementById('lista').innerHTML='<p style="color:#b3261e;font-weight:700"></p>'; document.getElementById('lista').firstChild.textContent='⚠️ Erro do servidor: '+(j.erro||('HTTP '+r.status)); return; }
     /* b-av5: o lembrete de 30/10 aparece AQUI — e o unico lugar que o dono
        ve ao abrir o painel sem clicar em "Buscar notas". Faixa no topo, que
        nao da pra nao ver. */
@@ -293,6 +307,14 @@ async function listar(){
       }
       av.textContent = j.aviso_prazo;
     }
+    /* 16/12/2026 (Codex A246): a falha da última busca aparece aqui também, mesmo sem nota nova */
+    var al = document.getElementById('alertaRodada');
+    if (j.alerta) {
+      if (!al) { al = document.createElement('div'); al.id = 'alertaRodada';
+        al.style.cssText = 'background:#fde2e1;border:2px solid #d93025;color:#8a1c14;padding:10px 12px;border-radius:9px;margin:10px 0;font-weight:700;line-height:1.4;';
+        var alvo2 = document.getElementById('lista'); if (alvo2 && alvo2.parentNode) alvo2.parentNode.insertBefore(al, alvo2); }
+      al.textContent = j.alerta;
+    } else if (al && al.parentNode) al.parentNode.removeChild(al);
     const arqs=j.arquivos||[]; const div=document.getElementById('lista');
     if(!arqs.length){ div.innerHTML='<p class="t">Nada pronto ainda. Clique em Buscar.</p>'; return; }
     div.innerHTML='<h3>Prontos pra importar</h3>'+arqs.map(a=>
@@ -306,7 +328,7 @@ async function listar(){
 async function confirmar(arq){
   if(!confirm('Confirma que já subiu '+arq+' no Bling? Isso marca as notas como importadas (não aparecem mais).'))return;
   try{ const r=await fetch('/'+LOJA+'/fbs/confirmar/'+encodeURIComponent(arq)+'?k='+K); const j=await r.json();
-    alert('Marcadas: '+JSON.stringify(j.marcadas)); listar(); }
+    alert(j.ok ? ('Marcadas: '+JSON.stringify(j.marcadas)) : ('NÃO marcado: '+(j.erro||('HTTP '+r.status)))); listar(); }
   catch(e){ alert('Erro: '+e.message); }
 }
 listar();
@@ -1672,6 +1694,8 @@ try {
         /* 13/09: loja sem Shopee Full sai do log como INFORMAÇÃO, não como falha — só a AMB
            tem Full hoje, e o ruído das outras escondia problema de verdade. */
         if (r.sem_full) console.log(`[fbs-cron] ${key}: sem Shopee Full — ${r.motivo}`);
+        /* 16/12/2026 (Codex A246): zero novas com falha na rodada NÃO é "0 nova(s)" — o log diz o que faltou */
+        else if (r.alerta) console.error(`[fbs-cron] ${key}: ${r.alerta} (${n} nova(s); período ${r.periodo ? r.periodo.de + '..' + r.periodo.ate : '?'})`);
         else console.log(`[fbs-cron] ${key}: ${r.ok ? (n + ' nova(s)') : ('sem notas — ' + (r.motivo || ''))} (período ${r.periodo ? r.periodo.de + '..' + r.periodo.ate : '?'})`);
       } catch (e) { console.error(`[fbs-cron] ${key} falhou:`, e.message); }
       await new Promise(r => setTimeout(r, 3000)); // respiro entre lojas

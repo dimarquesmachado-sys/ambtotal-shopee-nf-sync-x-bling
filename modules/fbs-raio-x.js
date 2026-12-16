@@ -45,7 +45,9 @@ function decodificarChave(chave) {
    conjunto que a extensão re-envia a cada abertura do Bling. */
 function listarPendentes(loja, tipo) {
   const st = fbsNf.estadoAtual(loja);
-  const arquivo = tipo === 'entrada' ? st.arquivo_entrada : st.arquivo_saida;
+  /* 16/12/2026: o lote ilegível não é oferecido à extensão (arquivo_* nulo) — o raio-x olha ele mesmo assim, pra dizer
+     ZIP_SEM_CHAVES_LEGIVEIS em vez de "nenhum arquivo baixado" */
+  const arquivo = tipo === 'entrada' ? (st.arquivo_entrada || st.arquivo_entrada_ilegivel) : (st.arquivo_saida || st.arquivo_saida_ilegivel);
   if (!arquivo) return { arquivo: null, arquivo_gerado_em: null, total_no_zip: 0, ja_marcadas: 0, pendentes: [], quando_marcou: null };
   const chaves = fbsNf.chavesDoZip(arquivo).filter(Boolean);
   const imp = fbsNf.lerImportadas(loja.key);
