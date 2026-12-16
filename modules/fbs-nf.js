@@ -259,9 +259,17 @@ async function fbsAguardar(loja, requestIds) {
   const pendentes = new Set(requestIds.map(Number));
   const prontos = new Set();
   const erros = [];
+  /* 16/12/2026 (Codex A246): a consulta RECUSADA (erro da API, ou a chamada que estoura) virava lista vazia — a tarefa
+     seguia "processando" e o fim parecia só demora. Agora conta, e a última mensagem vai junto pro estado da rodada. */
+  let falhasConsulta = 0, ultimaFalhaConsulta = null;
   for (let t = 0; t < STATUS_MAX_TENT && pendentes.size; t++) {
     const body = { request_id_list: { request_id: Array.from(pendentes) } };
-    const { data } = await shopee.shopeeApiCall(loja, '/api/v2/order/get_fbs_invoices_result', 'POST', body, null);
+    let data = null;
+    try {
+      const r = await shopee.shopeeApiCall(loja, '/api/v2/order/get_fbs_invoices_result', 'POST', body, null);
+      data = r && r.data;
+      if (!r || !r.ok || (data && data.error)) { falhasConsulta++; ultimaFalhaConsulta = String(JSON.stringify(data && (data.error || data)) || 'sem resposta').slice(0, 200); data = null; }
+    } catch (e) { falhasConsulta++; ultimaFalhaConsulta = String(e.message || e).slice(0, 200); }
     const lista = (data && data.result_list) || [];
     for (const r of lista) {
       const st = String(r.status || '').toUpperCase();
@@ -271,26 +279,38 @@ async function fbsAguardar(loja, requestIds) {
     }
     if (pendentes.size) await sleep(STATUS_ESPERA_MS);
   }
-  return { prontos: Array.from(prontos), erros, aindaProcessando: Array.from(pendentes) };
+  return { prontos: Array.from(prontos), erros, aindaProcessando: Array.from(pendentes), falhas_consulta: falhasConsulta, ultima_falha_consulta: ultimaFalhaConsulta };
 }
 
 // ── ETAPA 3: pega os links e BAIXA o conteúdo (link expira em 30min) ──
+/* 16/12/2026 (Codex A246): o download recusado, sem link ou que falha virava lista vazia — "nada baixado no período", rodada
+   limpa. A lista continua a mesma (a sonda dos tipos usa), e cada tarefa que não baixou vai em `.falhas` com o motivo. */
 async function fbsBaixar(loja, requestIds) {
-  if (!requestIds.length) return [];
-  const body = { request_id_list: { request_id: requestIds.map(Number) } };
-  const { data } = await shopee.shopeeApiCall(loja, '/api/v2/order/download_fbs_invoices', 'POST', body, null);
-  const resp = (data && data.response) || [];
   const bufs = [];
+  bufs.falhas = [];
+  if (!requestIds.length) return bufs;
+  const body = { request_id_list: { request_id: requestIds.map(Number) } };
+  let data = null, recusa = null;
+  try {
+    const r = await shopee.shopeeApiCall(loja, '/api/v2/order/download_fbs_invoices', 'POST', body, null);
+    data = r && r.data;
+    if (!r || !r.ok || (data && data.error)) recusa = 'download recusado: ' + String(JSON.stringify(data && (data.error || data)) || 'sem resposta').slice(0, 180);
+  } catch (e) { recusa = 'download falhou: ' + String(e.message || e).slice(0, 180); }
+  if (recusa) { for (const id of requestIds) bufs.falhas.push({ request_id: Number(id), motivo: recusa }); return bufs; }
+  const resp = (data && data.response) || [];
+  const vistos = new Set();
   for (const item of resp) {
+    vistos.add(Number(item.request_id));
     const link = item.file_link;
-    if (!link) continue;
+    if (!link) { bufs.falhas.push({ request_id: Number(item.request_id), motivo: 'sem link de download' }); continue; }
     try {
       const r = await fetch(link, { timeout: 60000 });
-      if (!r.ok) { console.error(`[fbs-nf] download HTTP ${r.status} req ${item.request_id}`); continue; }
+      if (!r.ok) { console.error(`[fbs-nf] download HTTP ${r.status} req ${item.request_id}`); bufs.falhas.push({ request_id: Number(item.request_id), motivo: 'HTTP ' + r.status }); continue; }
       const ab = await r.arrayBuffer();
       bufs.push({ request_id: item.request_id, buf: Buffer.from(ab) });
-    } catch (e) { console.error(`[fbs-nf] download falhou req ${item.request_id}: ${e.message}`); }
+    } catch (e) { console.error(`[fbs-nf] download falhou req ${item.request_id}: ${e.message}`); bufs.falhas.push({ request_id: Number(item.request_id), motivo: String(e.message || e).slice(0, 120) }); }
   }
+  for (const id of requestIds) if (!vistos.has(Number(id))) bufs.falhas.push({ request_id: Number(id), motivo: 'a Shopee não devolveu esta tarefa no download' });
   return bufs;
 }
 
@@ -335,16 +355,20 @@ function nfEmitente(dados) {
 
 // ── Junta vários ZIPs baixados num só conjunto de XMLs, separando por tpNF ──
 // tpNF=1 → saída (venda/remessa); tpNF=0 → entrada (retorno simbólico).
+/* 16/12/2026 (Codex A240): o ZIP (ou o XML) ilegível sumia da contagem — a rodada dizia "em dia". Agora é contado, com a
+   tarefa, e vira rodada parcial. */
 function separarXmls(bufsZip) {
   const saida = [], entrada = [], indefinido = [];
+  const ilegiveis = [];
   const vistos = new Set(); // dedup dentro do próprio pacote (mesma chave em ZIPs diferentes)
-  for (const { buf } of bufsZip) {
-    let zip; try { zip = new AdmZip(buf); } catch (e) { continue; }
-    for (const e of zip.getEntries()) {
+  for (const { buf, request_id } of bufsZip) {
+    let zip, entradas;
+    try { zip = new AdmZip(buf); entradas = zip.getEntries(); } catch (e) { ilegiveis.push({ request_id, motivo: 'ZIP ilegível' }); continue; }
+    for (const e of entradas) {
       if (e.isDirectory) continue;
       const nome = e.entryName.split('/').pop();
       if (!/\.xml$/i.test(nome)) continue;
-      let dados; try { dados = e.getData(); } catch (err) { continue; }
+      let dados; try { dados = e.getData(); } catch (err) { ilegiveis.push({ request_id, motivo: 'XML ilegível: ' + nome }); continue; }
       const chave = nfChave(dados, nome);
       if (chave && vistos.has(chave)) continue;
       if (chave) vistos.add(chave);
@@ -353,7 +377,7 @@ function separarXmls(bufsZip) {
       alvo.push({ nome, dados, chave, pedido_loja: nfPedidoLoja(dados) });
     }
   }
-  return { saida, entrada, indefinido };
+  return { saida, entrada, indefinido, ilegiveis };
 }
 
 function montarZip(itens) {
@@ -470,18 +494,138 @@ function acharPorPedido(lojaKey, pedidoLoja) {
 
 // ── Dedup por chave já importada (arquivo por loja) ──
 function arqImportadas(lojaKey) { return path.join(NF_DIR, '_importado-' + lojaKey + '.json'); }
+/* 16/12/2026 (Codex A239): o arquivo que evita reenvio era lido "na marra" (cortado = histórico vazio, e a próxima gravação
+   apagava o que havia) e gravado direto por cima (disco cheio = truncado, e a falha era engolida — a extensão ouvia "marcado").
+   Agora: só o arquivo que NÃO EXISTE é histórico vazio (1ª vez); o que não se lê é ERRO e fica intacto pra recuperação; e a
+   gravação vai num temporário renomeado (ou entra inteira, ou a anterior fica), com a falha subindo pra quem chamou. */
 function lerImportadas(lojaKey) {
-  try {
-    const j = JSON.parse(fs.readFileSync(arqImportadas(lojaKey), 'utf8'));
-    return { quando: j.quando || null, saida: Array.isArray(j.saida) ? j.saida : [], entrada: Array.isArray(j.entrada) ? j.entrada : [] };
-  } catch (e) { return { quando: null, saida: [], entrada: [] }; }
+  let txt;
+  try { txt = fs.readFileSync(arqImportadas(lojaKey), 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return { quando: null, saida: [], entrada: [] };
+    const err = new Error('não consegui ler o registro das notas importadas (' + String(e.message || e).slice(0, 120) + ')'); err.naoLeu = true; throw err;
+  }
+  let j;
+  try { j = JSON.parse(txt); } catch (e) { j = null; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) {
+    const err = new Error('o registro das notas importadas (' + path.basename(arqImportadas(lojaKey)) + ') está ilegível — ficou como estava, pra recuperação'); err.naoLeu = true; throw err;
+  }
+  return { quando: j.quando || null, saida: Array.isArray(j.saida) ? j.saida : [], entrada: Array.isArray(j.entrada) ? j.entrada : [] };
 }
 function gravarImportadas(lojaKey, reg) {
-  
   ensureDir(NF_DIR);
   if (reg.saida.length > 5000) reg.saida = reg.saida.slice(-5000);
   if (reg.entrada.length > 5000) reg.entrada = reg.entrada.slice(-5000);
-  try { fs.writeFileSync(arqImportadas(lojaKey), JSON.stringify(reg)); } catch (e) {}
+  const arq = arqImportadas(lojaKey);
+  try {
+    fs.writeFileSync(arq + '.tmp', JSON.stringify(reg));
+    fs.renameSync(arq + '.tmp', arq);
+  } catch (e) {
+    try { fs.unlinkSync(arq + '.tmp'); } catch (e2) {}
+    const err = new Error('não consegui gravar o registro das notas importadas (' + String(e.message || e).slice(0, 120) + ') — nada foi marcado'); err.naoGravou = true; throw err;
+  }
+}
+
+/* ── LOTES IMUTÁVEIS (16/12/2026, Codex A237/A238/A240) ───────────────────────
+   Antes, cada busca SOBRESCREVIA <loja>-saida-atual.zip: (A237) a extensão baixava o lote A, a busca seguinte gravava A+B no
+   mesmo nome, e a confirmação — que relê o arquivo pelo nome — dava baixa em B sem B ter ido pro Bling; (A238) uma busca curta
+   com uma nota nova trocava o ZIP de 30 dias por um de uma nota só, e as pendentes antigas sumiam da extensão.
+   Agora cada publicação é um LOTE com a versão no nome (<loja>-saida-v<versão>.zip), que nunca muda depois de publicado: a
+   confirmação de um lote dá baixa só no que ele tem. O lote novo leva as pendentes do anterior (o que não foi importado) mais o
+   que a rodada achou — a pendência segue até ser confirmada. O ZIP é conferido (relido) antes de publicar; se não passa, o
+   anterior fica. Os últimos LOTES_MANTER de cada sentido ficam em disco (a extensão que baixou um lote ainda o confirma);
+   lote mais velho que isso pede nova conferência. O -atual.zip da versão anterior é lido como o lote mais antigo. */
+const LOTES_MANTER = Math.max(2, Number(process.env.FBS_NF_LOTES_MANTER || 5));
+const RE_LOTE = (lojaKey, tipo) => new RegExp('^' + lojaKey.replace(/[^a-z0-9_-]/gi, '') + '-' + tipo + '-(atual|v(\\d+)-[0-9a-z]+)\\.zip$');
+function versaoDoLote(nome) { const m = /-v(\d+)-[0-9a-z]+\.zip$/.exec(nome); return m ? Number(m[1]) : 0; }
+function lotesDe(lojaKey, tipo) {
+  let nomes = [];
+  try { nomes = fs.readdirSync(NF_DIR); } catch (e) { return []; }
+  const re = RE_LOTE(lojaKey, tipo);
+  return nomes.filter(n => re.test(n)).sort((a, b) => versaoDoLote(b) - versaoDoLote(a) || (b < a ? -1 : b > a ? 1 : 0));
+}
+/* lê um lote INTEIRO: as notas (nome, dados, chave). Qualquer parte ilegível = lote ilegível (não dá pra saber o que ele tem,
+   então não se confirma nem se conta como "em dia"). Lote que não existe = expirado. */
+function lerLote(nomeArquivo) {
+  let buf;
+  try { buf = fs.readFileSync(path.join(NF_DIR, nomeArquivo)); }
+  catch (e) { return { ok: false, expirado: e && e.code === 'ENOENT', erro: e && e.code === 'ENOENT' ? 'o lote ' + nomeArquivo + ' não existe mais — confira de novo' : 'não consegui ler o lote ' + nomeArquivo }; }
+  let ents;
+  try { ents = new AdmZip(buf).getEntries(); } catch (e) { return { ok: false, ilegivel: true, erro: 'o lote ' + nomeArquivo + ' está ilegível (ZIP corrompido ou cortado)' }; }
+  const itens = [];
+  for (const e of ents) {
+    if (e.isDirectory || !/\.xml$/i.test(e.entryName)) continue;
+    let dados; try { dados = e.getData(); } catch (err) { return { ok: false, ilegivel: true, erro: 'o lote ' + nomeArquivo + ' tem XML ilegível (' + e.entryName + ')' }; }
+    const chave = nfChave(dados, e.entryName);
+    if (!chave) return { ok: false, ilegivel: true, erro: 'o lote ' + nomeArquivo + ' tem XML sem chave de acesso legível (' + e.entryName + ')' };
+    itens.push({ nome: e.entryName.split('/').pop(), dados, chave });
+  }
+  if (!itens.length) return { ok: false, ilegivel: true, erro: 'o lote ' + nomeArquivo + ' não tem nenhuma nota legível' };
+  return { ok: true, itens, chaves: itens.map(i => i.chave) };
+}
+/* publica um lote novo: grava num temporário, RELÊ e confere as chaves, e só então renomeia pro nome final. */
+function publicarLote(lojaKey, tipo, itens) {
+  ensureDir(NF_DIR);
+  const nome = lojaKey + '-' + tipo + '-v' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.zip';
+  const final = path.join(NF_DIR, nome), tmp = final + '.tmp';
+  try {
+    fs.writeFileSync(tmp, montarZip(itens));
+    let conf = null;
+    try { conf = new AdmZip(fs.readFileSync(tmp)).getEntries().filter(e => !e.isDirectory).map(e => nfChave(e.getData(), e.entryName)); } catch (e) { conf = null; }
+    const esperadas = itens.map(i => i.chave).sort().join(',');
+    if (!conf || conf.slice().sort().join(',') !== esperadas) throw new Error('o ZIP gravado não confere na releitura');
+    fs.renameSync(tmp, final);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (e2) {}
+    const err = new Error('não consegui publicar o lote de ' + tipo + ' (' + String(e.message || e).slice(0, 140) + ') — o lote anterior continua valendo'); err.naoPublicou = true; throw err;
+  }
+  // os mais velhos que LOTES_MANTER saem (a extensão que baixou um deles recebe "confira de novo")
+  for (const velho of lotesDe(lojaKey, tipo).slice(LOTES_MANTER)) { try { fs.unlinkSync(path.join(NF_DIR, velho)); } catch (e) {} }
+  return nome;
+}
+
+/* ── ESTADO DA RODADA (16/12/2026, Codex A246) ────────────────────────────────
+   O que faltou na última rodada (tipo recusado na geração, tarefa com erro ou ainda processando, consulta recusada, download
+   que falhou, ZIP ilegível, lote que não publicou), por loja, em disco — pro cron, o painel e a extensão apontarem a falha
+   mesmo com zero notas novas. `ultima_integra` é a última rodada sem falta nenhuma. */
+function arqRodada(lojaKey) { return path.join(NF_DIR, '_rodada-' + lojaKey + '.json'); }
+function lerRodada(lojaKey) { try { return JSON.parse(fs.readFileSync(arqRodada(lojaKey), 'utf8')); } catch (e) { return null; } }
+function alertaDaRodada(rod) {
+  if (!rod || rod.estado === 'completa') return null;
+  const f = rod.faltantes || {}, partes = [];
+  if (f.gerar && f.gerar.length) partes.push('a Shopee recusou ' + f.gerar.map(g => 'o tipo ' + g.tipo).join(', ') + ' (' + String(f.gerar[0].erro || '').slice(0, 120) + ')');
+  if (f.tarefas_erro && f.tarefas_erro.length) partes.push(f.tarefas_erro.length + ' tarefa(s) com erro na Shopee');
+  if (f.processando && f.processando.length) partes.push(f.processando.length + ' tarefa(s) ainda processando');
+  if (f.consulta) partes.push('a consulta das tarefas foi recusada ' + f.consulta + 'x');
+  if (f.download && f.download.length) partes.push(f.download.length + ' download(s) falharam (' + String(f.download[0].motivo || '').slice(0, 80) + ')');
+  if (f.ilegivel && f.ilegivel.length) partes.push(f.ilegivel.length + ' arquivo(s) ilegível(is)');
+  if (f.publicar) partes.push(f.publicar);
+  return (rod.estado === 'falha' ? '🚨 A última busca de NF do Shopee Full FALHOU: ' : '⚠️ A última busca de NF do Shopee Full veio INCOMPLETA: ')
+    + partes.join('; ') + '. Pode haver nota que não apareceu — rode a busca de novo (Ctrl+Alt+S).';
+}
+function gravarRodada(lojaKey, estado, faltantes) {
+  const antes = lerRodada(lojaKey);
+  const agora = new Date().toISOString();
+  const rod = { em: agora, estado, faltantes, ultima_integra: estado === 'completa' ? agora : ((antes && antes.ultima_integra) || null) };
+  try { ensureDir(NF_DIR); fs.writeFileSync(arqRodada(lojaKey) + '.tmp', JSON.stringify(rod)); fs.renameSync(arqRodada(lojaKey) + '.tmp', arqRodada(lojaKey)); }
+  catch (e) { console.error('[fbs-nf][' + lojaKey + '] não gravei o estado da rodada: ' + e.message); }
+  return rod;
+}
+function estadoDaRodada(faltantes, baixouAlgo) {
+  const f = faltantes;
+  const falta = (f.gerar.length + f.tarefas_erro.length + f.processando.length + f.download.length + f.ilegivel.length) > 0 || f.consulta > 0 || !!f.publicar;
+  if (!falta) return 'completa';
+  return baixouAlgo ? 'parcial' : 'falha';
+}
+/* uma rodada por loja de cada vez (cron e extensão juntos não publicam um por cima do outro) */
+const _filaRotina = new Map();
+function naFila(lojaKey, fn) {
+  const antes = _filaRotina.get(lojaKey) || Promise.resolve();
+  const vez = antes.catch(() => {}).then(fn);
+  const fim = vez.catch(() => {});
+  _filaRotina.set(lojaKey, fim);
+  fim.then(() => { if (_filaRotina.get(lojaKey) === fim) _filaRotina.delete(lojaKey); });
+  return vez;
 }
 
 // ── ROTINA COMPLETA: busca na Shopee → devolve o que há de novo ──
@@ -523,7 +667,10 @@ async function rotina(loja, opts = {}) {
   if (decl === 'nao') {
     return { ok: true, aviso_prazo: avisoPrazo, sem_full: true, motivo: 'esta empresa não usa Shopee Full (declarado em ' + (loja.prefixo || '') + '_FBS=0)' };
   }
+  return naFila(loja.key, () => rodada(loja, opts, avisoPrazo));
+}
 
+async function rodada(loja, opts, avisoPrazo) {
   ensureDir(NF_DIR);
   try { limpar(loja.key); } catch (e) {}   // remove ZIPs antigos com timestamp
   const end = ymdSP();
@@ -531,6 +678,10 @@ async function rotina(loja, opts = {}) {
   const start = ymdSP(new Date(Date.now() - (dias - 1) * 864e5));
   const fileType = 1; // XML
   const docStatus = 1; // autorizadas
+
+  /* o que faltou nesta rodada, por etapa (Codex A246) */
+  const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null };
+  const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertaDaRodada(rod) }; };
 
   // etapa 1: gera tarefas de cada tipo de documento pedido
   let requestIds = [];
@@ -541,7 +692,7 @@ async function rotina(loja, opts = {}) {
        aprendizado nunca acontecia, deixando a rotina tentar pra sempre. As mensagens são
        guardadas pra a mesma regra de permissão decidir logo abaixo. */
     try { const ids = await fbsGerar(loja, start, end, dt, fileType, docStatus); requestIds.push(...ids); }
-    catch (e) { errosGerar.push(String(e.message || e)); console.error(`[fbs-nf][${loja.key}] gerar tipo ${dt}: ${e.message}`); }
+    catch (e) { errosGerar.push(String(e.message || e)); faltantes.gerar.push({ tipo: dt, erro: String(e.message || e).slice(0, 200) }); console.error(`[fbs-nf][${loja.key}] gerar tipo ${dt}: ${e.message}`); }
     await sleep(400);
   }
   requestIds = Array.from(new Set(requestIds.map(Number)));
@@ -568,6 +719,7 @@ async function rotina(loja, opts = {}) {
     return {
       ok: true,
       aviso_prazo: avisoPrazo,
+      ...fechar(false),
       // ⚠️ MANTENHO `sem_documento: true` — NAO mudo a semantica do campo.
       //
       // Minha 1a versao punha `!houveErro` aqui. Mas a EXTENSAO do navegador
@@ -594,11 +746,22 @@ async function rotina(loja, opts = {}) {
 
   // etapa 2: espera ficar pronto
   const st = await fbsAguardar(loja, requestIds);
-  // etapa 3: baixa os prontos
+  faltantes.tarefas_erro = (st.erros || []).map(e => ({ request_id: e.request_id, msg: String(e.msg || '').slice(0, 160) }));
+  faltantes.processando = (st.aindaProcessando || []).slice();
+  faltantes.consulta = st.falhas_consulta || 0;
+  // etapa 3: baixa os prontos — a tarefa cujo download falhou tem UMA nova tentativa, só ela (Codex A246)
   const bufs = await fbsBaixar(loja, st.prontos);
+  let falhasDl = (bufs.falhas || []).slice();
+  if (falhasDl.length) {
+    await sleep(2000);
+    const de2 = await fbsBaixar(loja, falhasDl.map(f => f.request_id));
+    for (const b of de2) bufs.push(b);
+    falhasDl = (de2.falhas || []).slice();
+  }
+  faltantes.download = falhasDl;
   if (!bufs.length) {
     const msgs = (st.erros || []).map(e => e && e.msg).filter(Boolean);
-    return { ok: true, aviso_prazo: avisoPrazo, sem_documento: true, status: st,
+    return { ok: true, aviso_prazo: avisoPrazo, ...fechar(false), sem_documento: true, status: st,
              motivo: msgs.length
                ? ('a Shopee recusou os documentos (' + String(msgs[0]).slice(0, 200) + ') — se esta empresa não usa Full, declare ' + (loja.prefixo || '') + '_FBS=0 pra sair do ciclo')
                : 'nada baixado no período',
@@ -607,6 +770,7 @@ async function rotina(loja, opts = {}) {
 
   // separa e deduplica contra o histórico
   const sep = separarXmls(bufs);
+  faltantes.ilegivel = sep.ilegiveis || [];
   const imp = lerImportadas(loja.key);
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
   const novasSaida = sep.saida.filter(it => it.chave && !jaSaida.has(it.chave));
@@ -617,24 +781,29 @@ async function rotina(loja, opts = {}) {
   const amostra = sep.saida[0] || sep.entrada[0] || sep.indefinido[0];
   if (amostra) emitente = nfEmitente(amostra.dados);
 
-  // grava os ZIPs em disco (saída e entrada separados). NOME FIXO por tipo
-  // (sem timestamp): cada busca SOBRESCREVE o anterior em vez de acumular
-  // dezenas de ZIPs. A extensão lê sempre o mais recente por estadoAtual().
+  /* publica um LOTE novo por sentido (ver LOTES IMUTÁVEIS): as pendentes do lote anterior + o que esta rodada achou. Sem nada
+     novo em relação ao anterior, nada é publicado (o anterior segue). Lote anterior ilegível não segura a rodada: o novo sai
+     sem ele, e a falha fica no estado. */
   const escrito = {};
-  if (novasSaida.length) {
-    const nome = loja.key + '-saida-atual.zip';
-    fs.writeFileSync(path.join(NF_DIR, nome), montarZip(novasSaida));
-    escrito.saida = { nome, qtd: novasSaida.length };
-  }
-  if (novasEntrada.length) {
-    const nome = loja.key + '-entrada-atual.zip';
-    fs.writeFileSync(path.join(NF_DIR, nome), montarZip(novasEntrada));
-    escrito.entrada = { nome, qtd: novasEntrada.length };
+  for (const [tipo, novas, ja] of [['saida', novasSaida, jaSaida], ['entrada', novasEntrada, jaEntrada]]) {
+    if (!novas.length) continue;
+    const ult = lotesDe(loja.key, tipo)[0];
+    const anterior = ult ? lerLote(ult) : null;
+    if (anterior && !anterior.ok) faltantes.ilegivel.push({ lote: ult, motivo: anterior.erro });
+    const pendAnt = anterior && anterior.ok ? anterior.itens.filter(i => !ja.has(i.chave)) : [];
+    const jaNoLote = new Set(pendAnt.map(i => i.chave));
+    const acrescimo = novas.filter(i => !jaNoLote.has(i.chave));
+    if (!acrescimo.length) continue;
+    try {
+      const nome = publicarLote(loja.key, tipo, pendAnt.concat(acrescimo));
+      escrito[tipo] = { nome, qtd: pendAnt.length + acrescimo.length, novas_nesta_rodada: acrescimo.length };
+    } catch (e) { faltantes.publicar = e.message; console.error(`[fbs-nf][${loja.key}] ${e.message}`); }
   }
 
   const deparaAdd = gravarDePara(loja.key, sep.saida.concat(sep.entrada));
   return {
     ok: true,
+    ...fechar(true),
     // ⚠️ b-tdz2 (Codex, P2): o retorno de SUCESSO nao levava o aviso.
     //
     // E o caso MAIS COMUM: a Shopee responde, ha notas, tudo certo — e
@@ -664,7 +833,8 @@ function marcarImportadas(lojaKey, tipo, chaves) {
   return { adicionadas: add, total: (tipo === 'E' || tipo === 'entrada') ? imp.entrada.length : imp.saida.length };
 }
 
-// ── Lê um ZIP salvo e devolve as chaves que ele contém (pra marcar depois) ──
+// ── Lê um ZIP salvo e devolve as chaves que ele contém (só leitura: a listagem e o raio-x — que já trata a lista vazia
+//    como ZIP sem chaves legíveis). Pra DAR BAIXA, use confirmarLote (recusa o lote ilegível). ──
 function chavesDoZip(nomeArquivo) {
   try {
     const buf = fs.readFileSync(path.join(NF_DIR, nomeArquivo));
@@ -692,48 +862,56 @@ function limpar(lojaKey) {
   nomes.filter(n => padraoAntigo.test(n)).forEach(n => { try { fs.unlinkSync(path.join(NF_DIR, n)); } catch (e) {} });
 }
 
-// ── Lê o ZIP mais recente em disco e conta as NOVAS (sem buscar na Shopee) ──
+// ── Lê o LOTE mais recente de cada sentido e conta as NOVAS (sem buscar na Shopee) ──
 // É isto que a extensão consome: não gera nada, só olha o que o cron/painel
 // já baixou e diz quantas notas ali dentro ainda não foram importadas.
+/* 16/12/2026 (Codex A240/A246): o lote ilegível contava zero e a rota dizia "em dia" (ok, precisa=false); e com lote em disco o
+   aviso de prazo e a falha da última rodada não apareciam. Agora: lote ilegível não oferece download (url nula) e vira `alerta`;
+   o estado da última rodada (completa/parcial/falha, o que faltou, a última íntegra) e o aviso de prazo vão sempre. */
 function estadoAtual(loja) {
-  let nomes = [];
-  try { nomes = fs.readdirSync(NF_DIR); } catch (e) {}
-  const meus = nomes.filter(n => n.startsWith(loja.key + '-') && /\.zip$/.test(n))
-    .map(n => ({ n, t: (() => { try { return fs.statSync(path.join(NF_DIR, n)).mtimeMs; } catch (e) { return 0; } })() }))
-    .sort((a, b) => b.t - a.t);
-  // ⚠️ b-tdz2 (Codex, P1): esta e OUTRA funcao — `avisoPrazo` nao existe
-  // aqui. Minha substituicao em massa pegou este `return` tambem, e
-  // `/fbs/ext/estado` devolveria HTTP 500 pra quem nao tem ZIP ainda.
-  //
-  // 📌 3a vez que a troca automatica me pega hoje. Calculo o aviso aqui.
-  if (!meus.length) return { ok: true, aviso_prazo: avisoPrazoCnpj(loja), precisa: false, motivo: 'nenhum arquivo baixado ainda', novas_saida: 0, novas_entrada: 0 };
+  const rod = lerRodada(loja.key);
+  const base = { ok: true, aviso_prazo: avisoPrazoCnpj(loja), rodada: rod, alerta: alertaDaRodada(rod) };
+  const zSaida = lotesDe(loja.key, 'saida')[0] || null;
+  const zEntrada = lotesDe(loja.key, 'entrada')[0] || null;
+  // ⚠️ b-tdz2 (Codex, P1): o aviso é calculado aqui (`avisoPrazo` é variável da rotina, não desta função).
+  if (!zSaida && !zEntrada) return Object.assign(base, { precisa: false, motivo: 'nenhum arquivo baixado ainda', novas_saida: 0, novas_entrada: 0 });
 
-  const imp = lerImportadas(loja.key);
+  const imp = lerImportadas(loja.key);   // ilegível = erro (a rota responde 500 dizendo), nunca "nada importado"
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
-
-  // pega o ZIP de saída mais recente e o de entrada mais recente
-  const maisRecente = (tipo) => meus.find(x => x.n.includes('-' + tipo + '-'));
-  const zSaida = maisRecente('saida');
-  const zEntrada = maisRecente('entrada');
-
-  function novasDoZip(nome, jaSet) {
+  const ilegiveis = [];
+  function novasDoLote(nome, jaSet) {
     if (!nome) return { arquivo: null, novas: 0 };
-    const chaves = chavesDoZip(nome);
-    const novas = chaves.filter(c => c && !jaSet.has(c)).length;
-    return { arquivo: nome, novas };
+    const l = lerLote(nome);
+    if (!l.ok) { ilegiveis.push(l.erro); return { arquivo: null, ilegivel: nome, novas: 0 }; }
+    return { arquivo: nome, novas: l.chaves.filter(c => !jaSet.has(c)).length };
   }
-  const s = novasDoZip(zSaida && zSaida.n, jaSaida);
-  const e = novasDoZip(zEntrada && zEntrada.n, jaEntrada);
+  const s = novasDoLote(zSaida, jaSaida);
+  const e = novasDoLote(zEntrada, jaEntrada);
+  const alertas = [base.alerta].concat(ilegiveis.map(x => '🚨 ' + x + ' — não dá pra importar nem dar baixa nele; rode a busca de novo (Ctrl+Alt+S).')).filter(Boolean);
 
-  return {
-    ok: true,
+  return Object.assign(base, {
     precisa: (s.novas + e.novas) > 0,
     novas_saida: s.novas,
     novas_entrada: e.novas,
     arquivo_saida: s.arquivo,
     arquivo_entrada: e.arquivo,
+    arquivo_saida_ilegivel: s.ilegivel || undefined,     /* o raio-x olha o lote ilegível (e diz ZIP_SEM_CHAVES_LEGIVEIS) */
+    arquivo_entrada_ilegivel: e.ilegivel || undefined,
+    lote_ilegivel: ilegiveis.length ? ilegiveis : undefined,
+    alerta: alertas.length ? alertas.join('\n') : null,
     importadas: { saida: imp.saida.length, entrada: imp.entrada.length, quando: imp.quando }
-  };
+  });
+}
+
+/* ── Confirmação de um lote (a extensão chama depois de subir no Bling) — 16/12/2026 (Codex A237/A239/A240): dá baixa só no
+   que AQUELE lote tem (ele não muda depois de publicado); lote que não existe mais (expirado) ou ilegível é recusado (409,
+   "confira de novo"), e o registro que não grava sobe como erro (nada foi marcado). Repetir a confirmação não soma de novo. */
+function confirmarLote(lojaKey, nomeArquivo) {
+  const tipo = /-entrada-/.test(nomeArquivo) ? 'entrada' : 'saida';
+  const l = lerLote(nomeArquivo);
+  if (!l.ok) return { ok: false, status: 409, tipo, expirado: !!l.expirado, ilegivel: !!l.ilegivel, erro: l.erro };
+  const r = marcarImportadas(lojaKey, tipo, l.chaves);
+  return { ok: true, tipo, chaves: l.chaves.length, marcadas: r };
 }
 
 module.exports = {
@@ -744,6 +922,7 @@ module.exports = {
   cnpjDaLoja, cnpjDaChave,
   lerDePara, acharPorPedido, nfPedidoLoja, reconstruirDePara,
   NF_DIR, rotina, estadoAtual, marcarImportadas, chavesDoZip, caminhoZip, limpar,
+  confirmarLote, lerLote, lotesDe, lerRodada, alertaDaRodada, LOTES_MANTER,
   lerImportadas, nfEmitente, nfChave, ymdSP,
   // expostos p/ teste
   separarXmls, fbsGerar, fbsAguardar, fbsBaixar,
