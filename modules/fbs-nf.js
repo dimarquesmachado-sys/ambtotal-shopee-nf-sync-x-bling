@@ -373,6 +373,10 @@ function separarXmls(bufsZip) {
       if (chave && vistos.has(chave)) continue;
       if (chave) vistos.add(chave);
       const m = /<tpNF>\s*([01])\s*<\/tpNF>/.exec(dados.toString('utf8'));
+      /* Codex #38: o XML que abre mas não se identifica (sem chave de acesso) ou não se classifica (sem tpNF) nunca é publicado
+         — sem contar como falha, a rodada saía "completa" com nota faltando */
+      if (!chave) ilegiveis.push({ request_id, motivo: 'XML sem chave de acesso legível: ' + nome });
+      else if (!m) ilegiveis.push({ request_id, motivo: 'XML sem tipo (tpNF) legível: ' + nome });
       const alvo = !m ? indefinido : (m[1] === '1' ? saida : entrada);
       alvo.push({ nome, dados, chave, pedido_loja: nfPedidoLoja(dados) });
     }

@@ -139,6 +139,15 @@ const chavesDe = (nome) => { const l = fbs.lerLote(nome); assert.ok(l.ok, 'lote 
   assert.ok(r.rodada.estado !== 'completa' && /ilegível/.test(r.alerta || ''), 'Codex A240: ZIP baixado ilegível acusa: ' + JSON.stringify(r.rodada));
   assert.strictEqual(lotes()[0], L30, 'nada publicado: o lote anterior segue');
 
+  shopeeNormal([32]);                                 // Codex #38: o ZIP abre, mas um XML não tem chave e outro não tem tpNF
+  { const z = new AdmZip(); z.addFile('ok.xml', xml(32)); z.addFile('semchave.xml', Buffer.from('<NFe><ide><tpNF>1</tpNF></ide>'));
+    z.addFile('semtipo.xml', Buffer.from('<NFe><infNFe Id="NFe' + chave(33) + '"><ide>')); cfg.zips[41] = z.toBuffer(); }
+  r = await fbs.rotina(LOJA, {});
+  assert.ok(r.rodada.estado === 'parcial' && r.rodada.faltantes.ilegivel.length === 2 && /ilegível/.test(r.alerta || ''), 'Codex #38: XML sem chave/tpNF não deixa a rodada "completa": ' + JSON.stringify(r.rodada));
+  const L32 = r.arquivos.saida.nome;
+  fbs.confirmarLote('amb', L32);
+  fs.unlinkSync(path.join(NF_DIR, L32));
+
   fs.writeFileSync(path.join(NF_DIR, L30), Buffer.from('PK cortado'));      // o lote em disco corrompe
   e = fbs.estadoAtual(LOJA);
   assert.ok(e.ok && !e.arquivo_saida && e.lote_ilegivel && /ilegível/.test(e.alerta || ''), 'Codex A240: o estado acusa o lote ilegível e não oferece download: ' + JSON.stringify(e));

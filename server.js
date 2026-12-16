@@ -283,6 +283,8 @@ async function rodar(){
 }
 async function listar(){
   try{ const r=await fetch('/'+LOJA+'/fbs/pendentes?k='+K); const j=await r.json();
+    /* Codex #38: a resposta de erro (registro ilegível, por ex.) não é "nada pronto" — mostra o erro e não mexe nas faixas */
+    if(!r.ok || !j.ok){ document.getElementById('lista').innerHTML='<p style="color:#b3261e;font-weight:700"></p>'; document.getElementById('lista').firstChild.textContent='⚠️ Erro do servidor: '+(j.erro||('HTTP '+r.status)); return; }
     /* b-av5: o lembrete de 30/10 aparece AQUI — e o unico lugar que o dono
        ve ao abrir o painel sem clicar em "Buscar notas". Faixa no topo, que
        nao da pra nao ver. */
