@@ -565,56 +565,81 @@ async function _pacotes(loja, orderSn) {
 // devolve um ZIP com thermal_zpl_shipping_label.txt dentro -- ZPL, que e o formato nativo das
 // impressoras do checkout. Dois cuidados que a v2.6.0 nao tinha:
 //  1) o ZIP vem em modo streaming (tamanhos zerados no header) -> le pelo DIRETORIO CENTRAL;
-//  2) o ZPL termico comeca com um bloco grande de grafico (~DG do logo) e o ^XA aparece bem depois
-//     -> procura os marcadores numa janela ampla, e confia tambem no NOME do arquivo.
-function _zipLeCentral(buf) {
+//  2) o ZPL termico comeca com um bloco grande de grafico (~DG do logo) e o ^XA aparece bem depois.
+/* 16/12/2026 (auditoria do Codex A260): "etiqueta interrompida é entregue ao checkout como documento válido". Bastava UM marcador
+   de ZPL (^XA ou ~DG ou ^FO ou ^FD) e o PDF só precisava começar com %PDF; dentro do ZIP o NOME .txt bastava, só o 1º arquivo era
+   lido (um aviso em texto antes da etiqueta ganhava), a leitura pelo cabeçalho local aceitava ZIP cortado, e o HTTP do download
+   não decidia nada. Agora:
+   · ZPL só inteiro: tem ^XA, cada ^XA fecha com o seu ^XZ e o arquivo termina num ^XZ (o logotipo ~DG antes do 1º ^XA segue valendo);
+   · PDF só inteiro: começa com %PDF- e tem o %%EOF no fim;
+   · ZIP íntegro: lido SÓ pelo diretório central (é ele que tem os tamanhos no modo streaming), cada arquivo descompacta inteiro e
+     confere com o tamanho (e o CRC) do diretório — e procura, entre TODOS os arquivos, o que é etiqueta inteira;
+   · o download precisa de HTTP 2xx (o _docDownload). */
+function _zplInteiro(b) {
+  if (!b || b.length < 20) return false;
+  const t = b.toString('latin1');
+  const abre = (t.match(/\^XA/g) || []).length;
+  if (!abre) return false;
+  const blocos = (t.match(/\^XA[\s\S]*?\^XZ/g) || []).length;
+  return blocos === abre && t.lastIndexOf('^XZ') > t.lastIndexOf('^XA');
+}
+function _pdfInteiro(b) {
+  if (!b || b.length < 100 || b.slice(0, 5).toString('latin1') !== '%PDF-') return false;
+  return b.slice(Math.max(0, b.length - 1024)).toString('latin1').indexOf('%%EOF') >= 0;
+}
+
+/* todos os arquivos do ZIP, pelo diretório central — ZIP sem diretório (cortado) ou arquivo que não confere = erro */
+function _zipArquivos(buf) {
   let eocd = -1;
   for (let i = buf.length - 22; i >= 0 && i > buf.length - 66000; i--) { if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
-  if (eocd < 0) throw new Error('EOCD nao encontrado');
-  const cdOff = buf.readUInt32LE(eocd + 16);
-  if (buf.readUInt32LE(cdOff) !== 0x02014b50) throw new Error('diretorio central invalido');
-  const metodo = buf.readUInt16LE(cdOff + 10);
-  const tamComp = buf.readUInt32LE(cdOff + 20);
-  const fnLen = buf.readUInt16LE(cdOff + 28), exLen = buf.readUInt16LE(cdOff + 30);
-  const nome = buf.slice(cdOff + 46, cdOff + 46 + fnLen).toString('utf8');
-  const loc = buf.readUInt32LE(cdOff + 42);
-  const lfn = buf.readUInt16LE(loc + 26), lex = buf.readUInt16LE(loc + 28);
-  const ini = loc + 30 + lfn + lex;
-  const dados = tamComp > 0 ? buf.slice(ini, ini + tamComp) : buf.slice(ini);
-  const out = metodo === 0 ? dados : zlib.inflateRawSync(dados, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
-  return { nome, conteudo: out };
+  if (eocd < 0) throw new Error('ZIP sem o diretorio central (cortado?)');
+  const total = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const out = [];
+  for (let n = 0; n < total; n++) {
+    if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) throw new Error('diretorio central invalido');
+    const metodo = buf.readUInt16LE(off + 10);
+    const crc = buf.readUInt32LE(off + 16);
+    const tamComp = buf.readUInt32LE(off + 20), tamReal = buf.readUInt32LE(off + 24);
+    const fnLen = buf.readUInt16LE(off + 28), exLen = buf.readUInt16LE(off + 30), cmLen = buf.readUInt16LE(off + 32);
+    const nome = buf.slice(off + 46, off + 46 + fnLen).toString('utf8');
+    const loc = buf.readUInt32LE(off + 42);
+    off += 46 + fnLen + exLen + cmLen;
+    if (/\/$/.test(nome)) continue;   // pasta
+    if (loc + 30 > buf.length || buf.readUInt32LE(loc) !== 0x04034b50) throw new Error('cabecalho local invalido (' + nome + ')');
+    const lfn = buf.readUInt16LE(loc + 26), lex = buf.readUInt16LE(loc + 28);
+    const ini = loc + 30 + lfn + lex;
+    if (ini + tamComp > buf.length) throw new Error('arquivo cortado dentro do ZIP (' + nome + ')');
+    const dados = buf.slice(ini, ini + tamComp);
+    let conteudo;
+    if (metodo === 0) conteudo = dados;
+    else if (metodo === 8) conteudo = zlib.inflateRawSync(dados);   // inteiro: sem o "sync flush" que aceitava pedaço
+    else throw new Error('compressao nao suportada (' + metodo + ') em ' + nome);
+    if (conteudo.length !== tamReal) throw new Error('tamanho nao confere (' + nome + ')');
+    if (typeof zlib.crc32 === 'function' && (zlib.crc32(conteudo) >>> 0) !== crc) throw new Error('CRC nao confere (' + nome + ')');
+    out.push({ nome, conteudo });
+  }
+  return out;
 }
-
-function _zipLeLocal(buf) {   // plano B: cabecalho local (funciona quando o central falha)
-  const metodo = buf.readUInt16LE(8);
-  const fnLen = buf.readUInt16LE(26), exLen = buf.readUInt16LE(28);
-  const nome = buf.slice(30, 30 + fnLen).toString('utf8');
-  const dados = buf.slice(30 + fnLen + exLen);
-  const out = metodo === 0 ? dados : zlib.inflateRawSync(dados, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
-  return { nome, conteudo: out };
-}
-
-const _ehZpl = b => {
-  if (!b || b.length < 50) return false;
-  const t = b.slice(0, 8000).toString('latin1');   // janela ampla: o ^XA vem depois do grafico do logo
-  return t.indexOf('^XA') >= 0 || t.indexOf('~DG') >= 0 || t.indexOf('^FO') >= 0 || t.indexOf('^FD') >= 0;
-};
-const _ehPdfBuf = b => !!(b && b.length > 100 && b.slice(0, 4).toString('utf8') === '%PDF');
 
 function _extraiEtiqueta(buf) {
-  if (!buf || buf.length < 100) return { erro: 'resposta vazia/curta' };
-  if (_ehPdfBuf(buf)) return { formato: 'pdf', conteudo: buf };
-  if (_ehZpl(buf)) return { formato: 'zpl', conteudo: buf };
+  if (!buf || buf.length < 20) return { erro: 'resposta vazia/curta' };
+  /* Codex #39: o ZIP vem ANTES — um ZIP "stored" com o ZPL lá dentro também tem ^XA...^XZ no corpo e seria entregue inteiro
+     (o contêiner, não a etiqueta) */
   if (buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04) {   // ZIP "PK\x03\x04"
-    let z = null, erroZip = null;
-    try { z = _zipLeCentral(buf); } catch (e) { erroZip = 'central: ' + String(e.message || e).slice(0, 80); }
-    if (!z) { try { z = _zipLeLocal(buf); } catch (e) { erroZip = (erroZip || '') + ' | local: ' + String(e.message || e).slice(0, 80); } }
-    if (!z || !z.conteudo || z.conteudo.length < 50) return { erro: 'zip nao abriu (' + (erroZip || 'conteudo vazio') + ')' };
-    if (_ehPdfBuf(z.conteudo)) return { formato: 'pdf', conteudo: z.conteudo, arquivo: z.nome };
-    // o nome do arquivo ja entrega: thermal_zpl_shipping_label.txt
-    if (/zpl|\.txt$/i.test(z.nome) || _ehZpl(z.conteudo)) return { formato: 'zpl', conteudo: z.conteudo, arquivo: z.nome };
-    return { erro: 'zip aberto mas conteudo desconhecido (' + z.nome + ', ' + z.conteudo.length + ' bytes)', arquivo: z.nome };
+    let arqs;
+    try { arqs = _zipArquivos(buf); } catch (e) { return { erro: 'zip nao abriu inteiro (' + String(e.message || e).slice(0, 100) + ')' }; }
+    for (const a of arqs) {
+      if (_pdfInteiro(a.conteudo)) return { formato: 'pdf', conteudo: a.conteudo, arquivo: a.nome };
+      if (_zplInteiro(a.conteudo)) return { formato: 'zpl', conteudo: a.conteudo, arquivo: a.nome };
+    }
+    return { erro: 'zip sem etiqueta inteira (' + arqs.map(a => a.nome + ' ' + a.conteudo.length + 'b').join(', ').slice(0, 160) + ')' };
   }
+  if (_pdfInteiro(buf)) return { formato: 'pdf', conteudo: buf };
+  if (_zplInteiro(buf)) return { formato: 'zpl', conteudo: buf };
+  const t = buf.slice(0, 8000).toString('latin1');
+  if (t.indexOf('^XA') >= 0 || t.indexOf('~DG') >= 0) return { erro: 'ZPL cortado (etiqueta sem o ^XZ do fim)' };
+  if (buf.slice(0, 5).toString('latin1') === '%PDF-') return { erro: 'PDF cortado (sem o %%EOF do fim)' };
   return { erro: 'formato nao reconhecido' };
 }
 
@@ -648,7 +673,8 @@ async function _docDownload(loja, orderSn, tipo, pkg) {
     body: JSON.stringify({ shipping_document_type: tipo, order_list: [item] })
   });
   const buf = await resp.buffer();
-  const r = _extraiEtiqueta(buf);   // v2.6.1: aceita ZIP(ZPL), ZPL cru e PDF — e diz o motivo quando nao da
+  /* 16/12/2026 (Codex A260): o HTTP decide — resposta de erro não é etiqueta, por mais que o corpo pareça uma */
+  const r = (resp.status >= 200 && resp.status < 300) ? _extraiEtiqueta(buf) : { erro: 'download HTTP ' + resp.status };   // v2.6.1: aceita ZIP(ZPL), ZPL cru e PDF — e diz o motivo quando nao da
   const ok = !!(r && r.formato && r.conteudo);
   return {
     etiqueta: ok ? r : null, http: resp.status, bytes: buf ? buf.length : 0,
@@ -779,5 +805,7 @@ module.exports = {
   uploadInvoice,
   getShippingParameter,
   checarProntidaoEnvio,
-  shipOrder
+  shipOrder,
+  // 16/12/2026 (Codex A260): exposto pro teste da etiqueta inteira
+  _extraiEtiqueta
 };
