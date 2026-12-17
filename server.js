@@ -582,6 +582,12 @@ app.get('/:loja/interno/escrow/:orderSn', resolverLoja, async (req, res) => {
   try {
     const r = await shopee.shopeeApiCall(req.loja, '/api/v2/payment/get_escrow_detail', 'GET', null,
       `order_sn=${encodeURIComponent(orderSn)}`);
+    /* 17/12/2026 (Codex A264, o contrato individual): resposta de OUTRA venda (ou sem a identidade) não sai como repasse
+       deste pedido — ok:false com o motivo, e a resposta crua vai junto só pra conferência */
+    if (r.ok) {
+      const conf = shopee.conferirEscrow(orderSn, r.data && r.data.response);
+      if (!conf.ok) return res.json({ ok: false, loja: req.loja.key, order_sn: orderSn, erro: conf.motivo, pendente: true, resposta_divergente: r.data || null });
+    }
     return res.json({ ok: !!r.ok, loja: req.loja.key, order_sn: orderSn, resposta: r.data || null });
   } catch (e) {
     return res.status(500).json({ ok: false, erro: String((e && e.message) || e) });

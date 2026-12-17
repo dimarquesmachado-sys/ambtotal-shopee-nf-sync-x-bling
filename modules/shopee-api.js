@@ -817,6 +817,20 @@ async function etiquetaPedido(loja, orderSn, tipoForcado = null, rapido = false)
 // v2.4.0 - alimenta o dashboard de margem da Girassol (comissao + taxas de verdade)
 // =============================================================================
 
+/* 17/12/2026 (auditoria do Codex A264: "a margem pode receber o repasse de outra venda"): o repasse era atribuído ao
+   número PEDIDO mesmo quando a resposta da Shopee dizia que era de outra venda — e a rota de margem só devolvia os valores,
+   jogando fora a prova da troca. Agora o repasse só vale se a resposta disser que é DESTE pedido (response.order_sn) e
+   trouxer o order_income; senão sobe erro com o motivo e o pedido fica pendente (o dashboard não troca o valor que tem). */
+function conferirEscrow(orderSn, resposta) {
+  const alvo = String(orderSn || '').trim();
+  if (!resposta || typeof resposta !== 'object') return { ok: false, motivo: 'repasse sem resposta' };
+  const sn = resposta.order_sn != null ? String(resposta.order_sn).trim() : '';
+  if (!sn) return { ok: false, motivo: 'repasse sem o número do pedido na resposta — não confirmo de quem é' };
+  if (sn !== alvo) return { ok: false, motivo: 'repasse de OUTRA venda (' + sn + ') na resposta do ' + alvo };
+  if (!resposta.order_income || typeof resposta.order_income !== 'object') return { ok: false, motivo: 'repasse sem order_income' };
+  return { ok: true };
+}
+
 async function escrowPedido(loja, orderSn) {
   const apiPath = `/api/v2/payment/get_escrow_detail`;
   const tokens = await getValidShopeeToken(loja);
@@ -826,13 +840,16 @@ async function escrowPedido(loja, orderSn) {
   const url = `${SHOPEE_BASE}${apiPath}?partner_id=${partnerId}&timestamp=${timestamp}&access_token=${tokens.access_token}&shop_id=${tokens.shop_id}&sign=${sign}&order_sn=${encodeURIComponent(orderSn)}`;
   const data = await fetchShopeeComRetry(url);   // v2.4.3: o helper JA devolve o JSON parseado (nao e um Response)
   if (data.error) throw new Error(`get_escrow_detail erro: ${data.error} ${data.message || ''}`);
-  return (data.response) || null;
+  const conf = conferirEscrow(orderSn, data.response);   /* 17/12 (A264) */
+  if (!conf.ok) throw new Error(conf.motivo);
+  return data.response;
 }
 
 module.exports = {
   ehPedidoFull,
   etiquetaPedido,
   escrowPedido,
+  conferirEscrow,
   refreshShopeeToken,
   getValidShopeeToken,
   loadShopeeTokens,
