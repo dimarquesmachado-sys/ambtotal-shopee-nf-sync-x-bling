@@ -444,6 +444,18 @@ async function checarProntidaoEnvio(loja, orderSn) {
     return { pronto: false, jaArranjado: false, impedido: true, status: orderStatus };
   }
 
+  /* 17/12/2026 (auditoria do Codex A255: "só o primeiro pacote decide a conclusão"): pedido com MAIS DE UM volume — o 1º
+     organizado encerrava o pedido mesmo com o 2º ainda por enviar, e o ship_order só com o order_sn não diz qual pacote.
+     Agora: todos organizados = já organizado; qualquer outro caso = multiVolume (não organiza sozinho, não conclui) —
+     o motor registra pra conferência no Seller Center, com quantos volumes e quantos já estão organizados. */
+  const pacotes = Array.isArray(pedido.package_list) ? pedido.package_list.filter(Boolean) : [];
+  if (pacotes.length > 1) {
+    const organizados = pacotes.filter(p => p.is_shipment_arranged === true || p.fulfillment_status === 'LOGISTICS_REQUEST_CREATED').length;
+    console.log(`[checarProntidao][${loja.key}] order=${orderSn} ${pacotes.length} volumes, ${organizados} organizado(s)`);
+    if (organizados === pacotes.length) return { pronto: false, jaArranjado: true, status: 'todos_volumes_organizados', volumes: pacotes.length };
+    return { pronto: false, jaArranjado: false, multiVolume: true, volumes: pacotes.length, organizados, status: 'multi_volume' };
+  }
+
   // 1) Metodo preciso (pacote), se a API trouxe os campos
   if (typeof fulfillment === 'string' || typeof arranjado === 'boolean') {
     if (arranjado === true || fulfillment === 'LOGISTICS_REQUEST_CREATED') {
@@ -480,8 +492,9 @@ async function ehPedidoFull(loja, orderSn) {
     const dets = await buscarDetalhesPedidos(loja, [orderSn]);
     const d = Array.isArray(dets) ? dets[0] : null;
     if (!d) return { full: false, motivo: 'sem detalhe' };
-    const pkg = (d.package_list && d.package_list[0]) || {};
-    const alvos = [d.fulfillment_flag, pkg.fulfillment_flag, d.shipping_carrier, pkg.shipping_carrier]
+    /* 17/12 (A255): todos os pacotes, não só o 1º */
+    const pkgs = Array.isArray(d.package_list) ? d.package_list.filter(Boolean) : [];
+    const alvos = [d.fulfillment_flag, d.shipping_carrier, ...pkgs.flatMap(pkg => [pkg.fulfillment_flag, pkg.shipping_carrier])]
       .map(x => String(x || '').toLowerCase());
     const full = alvos.some(t => t.includes('fulfilled_by_shopee') || t === 'full' || t.startsWith('full'));
     return { full, motivo: alvos.filter(Boolean).join(' | ') || 'sem marcador' };
@@ -740,6 +753,15 @@ async function etiquetaPedido(loja, orderSn, tipoForcado = null, rapido = false)
   // 2) nº do pacote — varios fluxos de documento exigem, e sem ele a Shopee erra de forma generica
   const pkgs = await _pacotes(loja, orderSn);
   passos.push({ passo: 'pacotes', encontrados: pkgs });
+  /* 17/12/2026 (auditoria do Codex A255: "a etiqueta escolhe o primeiro número e devolve o primeiro documento válido"): com
+     MAIS DE UM volume, entregar a etiqueta de um só deixava o outro fora da conferência do checkout sem ninguém saber. O
+     checkout recebe um arquivo por pedido — então aqui não sai etiqueta nenhuma: sai o aviso de que são N volumes, pra
+     conferir no Seller Center (o checkout mostra o motivo no card). */
+  if (pkgs.length > 1) {
+    const err = new Error('pedido com ' + pkgs.length + ' volumes na Shopee — a etiqueta sai por volume: conferir e imprimir pelo Seller Center');
+    err.passos = passos; err.volumes = pkgs.length;
+    throw err;
+  }
   const pkg = pkgs[0] || null;
 
   const tipos = [...new Set([tipoForcado, sugerido, ...selec, 'THERMAL_AIR_WAYBILL', 'NORMAL_AIR_WAYBILL'].filter(Boolean))];

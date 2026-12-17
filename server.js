@@ -978,7 +978,8 @@ app.get('/:loja/interno/etiqueta', resolverLoja, async (req, res) => {
     }
     return res.end(r.conteudo);
   } catch (e) {
-    return res.status(502).json({ ok: false, loja: req.loja.key, order_sn: sn, erro: String(e.message || e).slice(0, 300), passos: e.passos || null });
+    /* 17/12 (Codex A255): pedido com vários volumes não é falha da Shopee — é 409, com quantos são (o checkout mostra o erro no card) */
+    return res.status(e.volumes ? 409 : 502).json({ ok: false, loja: req.loja.key, order_sn: sn, erro: String(e.message || e).slice(0, 300), volumes: e.volumes || undefined, passos: e.passos || null });
   }
 });
 
