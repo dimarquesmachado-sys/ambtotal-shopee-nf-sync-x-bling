@@ -98,6 +98,30 @@ async function blingFetch(loja, url, options = {}, tentativa = 1) {
   return response;
 }
 
+/* 17/12/2026 (auditoria do Codex A258: "mesmo número de loja em dois pedidos do Bling seleciona o primeiro sem conferência"):
+   o Bling pode ter DOIS pedidos com o mesmo numeroLoja (a venda importada duas vezes: uma cópia cancelada e a outra ativa).
+   Pegar o primeiro que casava deixava a ORDEM da resposta decidir de qual pedido sairia a NF. Agora todos os candidatos
+   exatos entram na decisão:
+   · um só → ele (como sempre);
+   · vários → fora os cancelados (situação 12, o "Cancelado" padrão do Bling); sobrou UM → ele;
+   · sobrou mais de um (ou nenhum) → AMBÍGUO: não escolhe — sobe erro com os candidatos e nada segue pro envio. */
+const SITUACAO_CANCELADO = 12;
+function escolherPedido(loja, alvo, candidatos) {
+  const vistos = new Map();
+  for (const p of candidatos || []) if (p && p.id != null && !vistos.has(String(p.id))) vistos.set(String(p.id), p);
+  const unicos = [...vistos.values()];
+  if (unicos.length <= 1) return unicos[0] || null;
+  const validos = unicos.filter(p => Number(p && p.situacao && p.situacao.id) !== SITUACAO_CANCELADO);
+  if (validos.length === 1) {
+    console.log(`[bling-api][${loja.key}] numeroLoja ${alvo}: ${unicos.length} pedidos no Bling, so ${validos[0].id} nao esta cancelado — usa ele`);
+    return validos[0];
+  }
+  const lista = unicos.map(p => ({ id: p.id, numero: p.numero || null, situacao: (p.situacao && (p.situacao.valor != null ? p.situacao.valor : p.situacao.id)) != null ? (p.situacao.valor != null ? p.situacao.valor : p.situacao.id) : null }));
+  const err = new Error(`numeroLoja ${alvo}: ${unicos.length} pedidos no Bling (${lista.map(c => c.numero || c.id).join(', ')}) e ${validos.length} sem cancelamento — nao escolho: conferir no Bling qual e o da venda`);
+  err.codigo = 'pedido_bling_ambiguo'; err.candidatos = lista;
+  throw err;
+}
+
 async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
   // 13/08 — o filtro `numeroLoja` do Bling e IGNORADO: ele responde a lista geral
   // (mais recentes primeiro). Pro fluxo do dia isso bastava, porque o pedido novo
@@ -117,8 +141,9 @@ async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
     }
     const lote = data.data || [];
     pedidos = pedidos.concat(lote);
-    const achouAqui = lote.find(p => String((p && p.numeroLoja) || '').trim() === alvoP);
-    if (achouAqui) return achouAqui;
+    /* 17/12 (A258): TODOS os que casam nesta pagina — o primeiro nao decide sozinho */
+    const achadosAqui = lote.filter(p => String((p && p.numeroLoja) || '').trim() === alvoP);
+    if (achadosAqui.length) return escolherPedido(loja, alvoP, achadosAqui);
     if (lote.length < porPagina) break;   // acabou a lista
     if (pagina < maxPaginas) await new Promise(r => setTimeout(r, 400));   // respiro do rate limit do Bling
   }
@@ -130,12 +155,12 @@ async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
   // upload_invoice/ship_order, e a Shopee imprimia DANFE alheia na etiqueta.
   // Agora exige casamento EXATO do numeroLoja; sem isso, trata como "sem pedido".
   const alvo = String(orderSn).trim();
-  const exato = pedidos.find(p => String((p && p.numeroLoja) || '').trim() === alvo);
-  if (!exato) {
+  const exatos = pedidos.filter(p => String((p && p.numeroLoja) || '').trim() === alvo);
+  if (!exatos.length) {
     console.log(`[bling-api][${loja.key}] numeroLoja ${alvo}: Bling devolveu ${pedidos.length} pedido(s) e NENHUM bate — ignorado (evita NF de outro pedido)`);
     return null;
   }
-  return exato;
+  return escolherPedido(loja, alvo, exatos);
 }
 
 /* 10/12 — o CRON procurava cada pedido so nos 10 mais RECENTES do Bling (o numeroLoja acima e ignorado pela API).
@@ -147,12 +172,14 @@ async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
    'erro' no pedido) e a pagina que falhou e relida no proximo pedido — nunca vira "nao encontrado" calado. */
 function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15 } = {}) {
   const POR_PAGINA = 100;
-  const porNumero = new Map();
+  const porNumero = new Map();   /* 17/12 (A258): numeroLoja → TODOS os pedidos da janela com ele (nao so o primeiro) */
+  const vistoNaPagina = new Map();
   let lidas = 0;
   let acabou = false;
   return async function acharNaJanela(orderSn) {
     const alvo = String(orderSn).trim();
-    while (!porNumero.has(alvo) && !acabou) {
+    /* achou na ultima pagina lida: le mais UMA — a copia duplicada costuma cair logo ao lado (a lista e por data) */
+    while ((!porNumero.has(alvo) || vistoNaPagina.get(alvo) === lidas) && !acabou) {
       const pagina = lidas + 1;
       if (pagina > 1) await new Promise(r => setTimeout(r, 400));   // respiro do rate limit do Bling
       const url = `${BLING_BASE}/pedidos/vendas?dataInicial=${dataInicial}&dataFinal=${dataFinal}&limite=${POR_PAGINA}&pagina=${pagina}`;
@@ -167,7 +194,9 @@ function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15 } =
       lidas = pagina;
       for (const p of data.data) {
         const k = String((p && p.numeroLoja) || '').trim();
-        if (k && !porNumero.has(k)) porNumero.set(k, p);
+        if (!k) continue;
+        if (!porNumero.has(k)) { porNumero.set(k, []); vistoNaPagina.set(k, pagina); }
+        porNumero.get(k).push(p);
       }
       if (data.data.length < POR_PAGINA) acabou = true;   // acabou a lista
       else if (lidas >= maxPaginas) {
@@ -175,7 +204,7 @@ function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15 } =
         console.log(`[bling-api][${loja.key}] janela ${dataInicial}..${dataFinal}: parou no teto de ${maxPaginas} paginas sem ler a lista inteira`);
       }
     }
-    return porNumero.get(alvo) || null;
+    return porNumero.has(alvo) ? escolherPedido(loja, alvo, porNumero.get(alvo)) : null;
   };
 }
 
@@ -293,6 +322,7 @@ module.exports = {
   BLING_BASE,
   buscarPedidoPorNumeroLoja,
   criarBuscaPorJanela,
+  escolherPedido,
   buscarPedidoDetalhes,
   buscarNfPorPedido,
   buscarNfPorId,

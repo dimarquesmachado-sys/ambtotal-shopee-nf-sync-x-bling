@@ -15,10 +15,19 @@ async function processarPedido(loja, orderSn, opts = {}) {
      numeroLoja preenchido. As rotas manuais passam janela funda (12 páginas, como o
      re-sync aprendeu); o CRON segue sem opts (pedido novo está no topo, e paginar
      fundo a cada não-importado multiplicaria chamadas ao Bling). 10/12: o topo NÃO basta — ver abaixo. */
-  let pedidoBling = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: Number(opts.maxPaginas) || 1 });
-  /* 10/12: fora do topo, o CRON procura na janela de datas do ciclo (ver criarBuscaPorJanela no bling-api.js) —
-     o pedido que esperava a NF ficava "nao encontrado" pra sempre. */
-  if (!pedidoBling && typeof opts.acharNaJanela === 'function') pedidoBling = await opts.acharNaJanela(orderSn);
+  let pedidoBling;
+  try {
+    pedidoBling = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: Number(opts.maxPaginas) || 1 });
+    /* 10/12: fora do topo, o CRON procura na janela de datas do ciclo (ver criarBuscaPorJanela no bling-api.js) —
+       o pedido que esperava a NF ficava "nao encontrado" pra sempre. */
+    if (!pedidoBling && typeof opts.acharNaJanela === 'function') pedidoBling = await opts.acharNaJanela(orderSn);
+  } catch (e) {
+    /* 17/12 (Codex A258): dois pedidos no Bling com este numeroLoja e nenhum criterio separa — nada segue pro envio */
+    if (e && e.codigo === 'pedido_bling_ambiguo') {
+      return { order_sn: orderSn, loja: loja.key, status: 'pedido_bling_ambiguo', detalhe: String(e.message).slice(0, 300), candidatos: e.candidatos };
+    }
+    throw e;
+  }
   if (!pedidoBling) {
     return { order_sn: orderSn, loja: loja.key, status: 'pedido_bling_nao_encontrado' };
   }
