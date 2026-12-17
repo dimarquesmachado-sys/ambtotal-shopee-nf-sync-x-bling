@@ -138,6 +138,9 @@ async function fontes(get, rotulo) {
     const j0 = JSON.parse(r0.b);
     assert.ok(r0.st === 200 && j0.rodada && /access_token=\*+/.test(JSON.stringify(j0.rodada)) && /FALHOU/.test(j0.alerta || ''), 'o estado tinha que trazer a rodada antiga do disco, com o token COBERTO: ' + r0.b.slice(0, 500).replace(/S3NT-[^\s"&]*/g, '«SEGREDO»'));
     semSentinela(r0, 'A › /amb/fbs/ext/estado (rodada antiga do disco)');
+    /* a resposta que teve algo coberto não leva o ETag que o Express calcula do corpo ORIGINAL (um resumo do texto com o
+       token dentro: dava pra testar palpites contra ele, fora do servidor) */
+    assert.strictEqual(r0.h.etag, undefined, 'a resposta coberta saiu com o ETag do conteúdo original: ' + r0.h.etag);
     await fontes(get, 'A');
     /* chave errada e rota que não existe: nada volta do que veio na URL */
     semSentinela(await get('/amb/fbs/ext/estado?k=' + S.admin + 'x'), 'A › chave errada');

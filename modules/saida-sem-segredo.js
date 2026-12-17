@@ -22,8 +22,9 @@
      2. o que estiver guardado nos arquivos de token do disco (lidos a cada minuto) e o que alguém registrar;
      3. o valor de access_token / refresh_token / client_secret onde quer que apareça (URL, JSON, HTML, objeto no log);
      4. "Bearer …" e "Basic …", e chave privada em PEM;
-     5. na RESPOSTA, a chave que a própria requisição trouxe (?k=, ?key=, x-admin-key, x-internal-key, x-token-leitura,
-        x-api-key): não volta, seja ela qual for.
+     5. na RESPOSTA, a chave que a própria requisição trouxe (?k=, ?key= e os cabeçalhos de chave: x-admin-key,
+        x-internal-key, x-token-leitura, x-api-key, x-ritmo-key, x-toolbox-key, x-mm-key, x-admin-token): não volta, seja
+        ela qual for.
 
    SEM ORÁCULO (Codex, 17/12, no PR da Expedição). A resposta é vista por quem pediu — e quem pede escolhe parte do que
    volta (o 404 repete o caminho; rota de erro repete parâmetro). Se a rede cobrisse na resposta "o que é segredo", bastava
@@ -76,7 +77,7 @@ const estado = {
   compilado: null, sujo: true,
   pastas: [], arquivosVistos: 0,
   contagem: { respostas: 0, log: 0, falhas: 0 },
-  avisados: new Map(),
+  avisados: new Map(), minutoDosAvisos: 0, avisosNoMinuto: 0,
   escreverLog: null,
 };
 const MAX_MOVEIS = 600;
@@ -304,11 +305,15 @@ function mascararTexto(texto, modo) {
 const MARCA = Symbol('saida-sem-segredo');
 const RE_BINARIO = /^(image|audio|video|font)\/|^application\/(zip|pdf|gzip|octet-stream|x-zip-compressed|x-7z-compressed|vnd\.openxmlformats|vnd\.ms-excel|msword)/i;
 
+const MAX_AVISOS_POR_MINUTO = 30;   /* o caminho da requisição entra no aviso, e quem pede escolhe o caminho: o log não vira alvo */
 function avisar(st, rotulos) {
   estado.contagem.respostas++;
   const chave = st.rota + ' ‹ ' + rotulos.join(', ');
   const agora = Date.now();
   if ((estado.avisados.get(chave) || 0) > agora - 3600000) return;
+  const minuto = Math.floor(agora / 60000);
+  if (estado.minutoDosAvisos !== minuto) { estado.minutoDosAvisos = minuto; estado.avisosNoMinuto = 0; }
+  if (++estado.avisosNoMinuto > MAX_AVISOS_POR_MINUTO) return;
   estado.avisados.set(chave, agora);
   if (estado.avisados.size > 500) estado.avisados.clear();
   let linha = '[segredos] ⚠ ' + st.rota + ' ia devolver ' + rotulos.join(', ') + ' — troquei por asteriscos. Conserte a origem: resposta não leva segredo.\n';
@@ -354,26 +359,31 @@ function pedaco(st, chunk, enc) {
    jeito a certa, a errada e o palpite (sem oráculo). Só os lugares que são SEMPRE chave nestes serviços; o token de
    sessão (Authorization, cookie) fica de fora — tela que devolve a própria sessão continua funcionando. */
 const RE_PARAMETRO_DE_CHAVE = /^(k|key)$/i;
-const CABECALHOS_DE_CHAVE = ['x-admin-key', 'x-internal-key', 'x-token-leitura', 'x-api-key'];
+const CABECALHOS_DE_CHAVE = ['x-admin-key', 'x-internal-key', 'x-token-leitura', 'x-api-key', 'x-ritmo-key', 'x-toolbox-key', 'x-mm-key', 'x-admin-token'];
+/* requisição de verdade traz UMA chave. O teto existe porque cada chave é procurada em cada pedaço da resposta: sem ele,
+   uma URL com mil `k=` faria o servidor varrer mil vezes uma resposta grande */
+const MAX_CHAVES_DA_REQUISICAO = 4;
 function chavesDaRequisicao(req) {
   const valores = new Set();
+  const cab = (req && req.headers) || {};
+  for (const nome of CABECALHOS_DE_CHAVE) if (typeof cab[nome] === 'string' && valores.size < MAX_CHAVES_DA_REQUISICAO) valores.add(cab[nome].trim());
   const url = String((req && (req.originalUrl || req.url)) || '');
   const q = url.indexOf('?');
   if (q >= 0) {
+    let vistas = 0;
     for (const par of url.slice(q + 1).split('#')[0].split('&')) {
       const i = par.indexOf('=');
       if (i <= 0) continue;
       let nome = par.slice(0, i);
       try { nome = decodeURIComponent(nome); } catch (e) { /* nome mal codificado: vale como veio */ }
       if (!RE_PARAMETRO_DE_CHAVE.test(nome)) continue;
+      if (++vistas > MAX_CHAVES_DA_REQUISICAO) break;
       const cru = par.slice(i + 1);
       valores.add(cru);
       try { valores.add(decodeURIComponent(cru)); } catch (e) { /* valor mal codificado: fica só o cru */ }
       try { valores.add(decodeURIComponent(cru.replace(/\+/g, ' '))); } catch (e) { /* idem */ }
     }
   }
-  const cab = (req && req.headers) || {};
-  for (const nome of CABECALHOS_DE_CHAVE) if (typeof cab[nome] === 'string') valores.add(cab[nome].trim());
   const formas = new Set();
   for (const v of valores) if (forte(v)) for (const f of formasDe(v)) formas.add(f);
   if (!formas.size) return null;
@@ -410,10 +420,15 @@ function protegerResposta(res, req) {
     } catch (e) { estado.contagem.falhas++; return _writeHead.apply(this, arguments); }
     return _writeHead.apply(this, args);
   };
+  /* a resposta que teve algo coberto não leva a impressão digital do conteúdo ORIGINAL: o ETag (o Express calcula um do
+     corpo antes de mandar) e o Content-MD5 são um resumo do texto com o segredo dentro — dava pra testar palpites contra
+     ele, fora do servidor */
+  const semResumoDoOriginal = (r) => { try { if (!r.headersSent && typeof r.removeHeader === 'function') { r.removeHeader('ETag'); r.removeHeader('Content-MD5'); } } catch (e) { estado.contagem.falhas++; } };
   res.write = function (chunk, enc, cb) {
     let novo = null;
     try { novo = pedaco(st, chunk, enc); } catch (e) { estado.contagem.falhas++; }
     if (!novo) return _write.apply(this, arguments);
+    semResumoDoOriginal(this);
     return typeof enc === 'function' ? _write.call(this, novo, enc) : _write.call(this, novo, cb);
   };
   res.end = function (chunk, enc, cb) {
@@ -421,6 +436,7 @@ function protegerResposta(res, req) {
     let novo = null;
     try { novo = pedaco(st, chunk, enc); } catch (e) { estado.contagem.falhas++; }
     if (!novo) return _end.apply(this, arguments);
+    semResumoDoOriginal(this);
     return typeof enc === 'function' ? _end.call(this, novo, enc) : _end.call(this, novo, cb);
   };
   return res;
@@ -519,7 +535,7 @@ function resumo() {
 function _zerar() {
   estado.instalado = false; estado.desligado = false; estado.fixos.clear(); estado.moveis.clear(); estado.fracas.clear(); estado.curtas.clear(); estado.daResposta.clear();
   estado.compilado = null; estado.sujo = true; estado.pastas = []; estado.arquivosVistos = 0; estado.avisados.clear();
-  estado.contagem = { respostas: 0, log: 0, falhas: 0 }; estado.escreverLog = null;
+  estado.contagem = { respostas: 0, log: 0, falhas: 0 }; estado.escreverLog = null; estado.minutoDosAvisos = 0; estado.avisosNoMinuto = 0;
 }
 
 module.exports = { instalar, protegerResposta, liberarTokens, registrar, mascararTexto, mascararBuffer, limparMensagemDeRede, protegerErroDeRede, resumo, forte, ehNomeDeSegredo, lerAmbiente, varrerPastas, _zerar };

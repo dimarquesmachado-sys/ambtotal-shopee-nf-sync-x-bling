@@ -196,6 +196,10 @@ async function comServidor(manipulador, fn) {
     if (u === '/token-sem-pedir') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ token: 'tokenRENOVADO_AMB_006' })); }
     if (u === '/vazio') { res.writeHead(204); return res.end(); }
     if (u === '/eco') { const k = new URL(req.url, 'http://x').searchParams.get('k'); res.setHeader('Content-Type', 'application/json'); res.setHeader('X-Voce-Pediu', req.url); return res.end(JSON.stringify({ voce_pediu: req.url, link: '/arquivo?nome=a.zip&k=' + encodeURIComponent(k || ''), solta: k, do_header: req.headers['x-admin-key'] || null, interna: req.headers['x-internal-key'] || null, sessao: String(req.headers.authorization || '').replace(/^Bearer /, '') })); }
+    if (u.indexOf('/aviso/') === 0) { res.setHeader('Content-Type', 'text/plain'); return res.end('k=' + ADMIN); }
+    if (u === '/eco-cab') { const c = new URL(req.url, 'http://x').searchParams.get('c'); res.setHeader('Content-Type', 'text/plain'); return res.end('veio: ' + req.headers[c]); }
+    if (u === '/etag') { const b = /sem=1/.test(req.url) ? '{"ok":true}' : JSON.stringify({ k: ADMIN }); res.setHeader('Content-Type', 'application/json'); res.setHeader('ETag', 'W/"resumo-do-corpo-original"'); res.setHeader('Content-MD5', 'bWQ1ZG9jb3Jwbw=='); return res.end(b); }
+    if (u === '/etag-em-pedacos') { res.setHeader('Content-Type', 'text/plain'); res.setHeader('ETag', '"resumo"'); res.write('k=' + ADMIN); return res.end(' fim'); }
     if (u.indexOf('/reflete/') === 0) { res.statusCode = 404; res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end('<pre>Cannot GET ' + decodeURIComponent(u) + '</pre>'); }
     if (u === '/estranho') { res.setHeader('Content-Type', 'text/plain'); res.write(new Uint8Array(Buffer.from('k=' + ADMIN + ' '))); return res.end(String(12345)); }
     res.writeHead(404); res.end('nao');
@@ -254,6 +258,32 @@ async function comServidor(manipulador, fn) {
       assert.strictEqual(j3.sessao, 'sessaoDoUsuario-123456', 'o token de SESSÃO (Authorization) não é chave de serviço: a tela que devolve a própria sessão continua funcionando'); }
     r = await pedir('/eco?q=naoSouChave-12345&pagina=k=naoSouChave-12345');
     assert.ok(JSON.parse(r.corpo.toString('utf8')).voce_pediu === '/eco?q=naoSouChave-12345&pagina=k=naoSouChave-12345', 'parâmetro que não é chave volta como veio: ' + r.corpo);
+    /* o teto: requisição de verdade traz UMA chave — só as 4 primeiras de uma URL são procuradas na resposta */
+    r = await pedir('/eco?' + [1, 2, 3, 4, 5, 6].map((n) => 'k=chaveNumero-000' + n).join('&'));
+    { const vp = JSON.parse(r.corpo.toString('utf8')).voce_pediu;
+      assert.ok(/^\/eco\?(k=\*{16}&){4}k=chaveNumero-0005&k=chaveNumero-0006$/.test(vp), 'as 4 primeiras cobertas, as outras não (sem o teto, mil chaves na URL = mil varreduras da resposta): ' + vp); }
+    /* os outros cabeçalhos que são chave nestes serviços */
+    for (const cab of ['x-ritmo-key', 'x-toolbox-key', 'x-mm-key', 'x-admin-token', 'x-token-leitura', 'x-api-key']) {
+      const srvEco = await pedir('/eco-cab?c=' + cab, { [cab]: 'chaveNoCabecalho-77' });
+      assert.strictEqual(srvEco.corpo.toString('utf8'), 'veio: ' + '*'.repeat(19), cab + ' é lugar de chave: ' + srvEco.corpo);
+    }
+    r = await pedir('/eco-cab?c=x-session-token', { 'x-session-token': 'sessaoDoGalpao-1234' });
+    assert.strictEqual(r.corpo.toString('utf8'), 'veio: sessaoDoGalpao-1234', 'x-session-token é sessão, não chave de serviço: volta como veio');
+
+    /* a resposta que teve algo coberto não leva o resumo (ETag, Content-MD5) do conteúdo ORIGINAL; a que não teve, leva */
+    r = await pedir('/etag');
+    assert.ok(!r.corpo.includes(ADMIN) && r.headers.etag === undefined && r.headers['content-md5'] === undefined, 'coberta: sem ETag nem Content-MD5 do texto com o segredo: ' + JSON.stringify(r.headers));
+    r = await pedir('/etag?sem=1');
+    assert.ok(r.headers.etag === 'W/"resumo-do-corpo-original"' && r.headers['content-md5'] === 'bWQ1ZG9jb3Jwbw==', 'sem nada coberto: o ETag e o Content-MD5 ficam: ' + JSON.stringify(r.headers));
+    r = await pedir('/etag-em-pedacos');
+    assert.ok(r.corpo.toString() === 'k=' + '*'.repeat(21) + ' fim' && r.headers.etag === undefined, 'coberta no write(): o ETag sai antes dos cabeçalhos irem: ' + JSON.stringify(r.headers));
+
+    /* o aviso tem teto por minuto (o caminho entra no aviso, e quem pede escolhe o caminho): 80 rotas diferentes vazando
+       de uma vez continuam TODAS cobertas, mas o log não recebe 80 linhas */
+    for (let n = 0; n < 80; n++) { const ra = await pedir('/aviso/' + n); assert.strictEqual(ra.corpo.toString(), 'k=' + '*'.repeat(21), 'a resposta ' + n + ' continua coberta, com ou sem aviso'); }
+    { const linhas = avisos.filter((l) => l.includes('GET /aviso/')).length;
+      assert.ok(linhas >= 1 && linhas <= 60, 'o aviso tem teto de 30 por minuto (80 pedidos pegam no máximo dois minutos): ' + linhas); }
+
     r = await pedir('/eco?k=curta1');
     assert.ok(JSON.parse(r.corpo.toString('utf8')).solta === 'curta1', 'valor curto demais (acertaria texto legítimo da página) não é trocado');
 
