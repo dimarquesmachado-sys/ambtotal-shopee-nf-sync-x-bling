@@ -210,10 +210,17 @@ async function shopeeApiCall(loja, apiPath, method = 'GET', body = null, extraQu
    Agora a janela é fatiada de 15 em 15 dias e cada fatia é paginada até o fim. O filtro é
    por UPDATE time: cancelamento é evento de atualização — um pedido criado há 40 dias e
    cancelado ontem tem que aparecer numa varredura de 7 dias. */
+/* 17/12/2026 (auditoria do Codex A266: "varredura de cancelados pode encerrar sem cobrir a janela"): além do teto de
+   páginas, agora também é fatia INCOMPLETA (em `truncado`, com o motivo):
+     · "tem mais" sem cursor, ou o MESMO cursor de novo (antes: encerrava a fatia calado);
+     · resposta sem a lista, ou HTTP de erro sem o erro da Shopee no corpo (antes: lista vazia = "nenhum cancelado") —
+       com `opts.tolerante` a fatia que falhou vira trecho incompleto e as outras seguem (o chamador aproveita o que veio);
+       sem ele, o erro sobe como sempre (o cron de NF/envio quer saber).
+   `opts.ini`/`opts.fim` (epoch s): refazer SÓ um trecho, em vez dos `diasAtras`. */
 async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {}) {
   const porAtualizacao = opts.porAtualizacao !== false && String(orderStatus).toUpperCase() === 'CANCELLED';
-  const fim0 = Math.floor(Date.now() / 1000);
-  const ini0 = fim0 - (Math.max(1, diasAtras) * 86400);
+  const fim0 = Number(opts.fim) > 0 ? Math.floor(Number(opts.fim)) : Math.floor(Date.now() / 1000);
+  const ini0 = Number(opts.ini) > 0 ? Math.floor(Number(opts.ini)) : fim0 - (Math.max(1, diasAtras) * 86400);
   const JANELA = 15 * 86400;                       /* teto da Shopee */
   const todos = [];
   const vistos = new Set();
@@ -221,21 +228,25 @@ async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {
   for (let de = ini0; de < fim0; de += JANELA) {
     const ate = Math.min(de + JANELA - 1, fim0);
     let cursor = '';
+    const cursores = new Set();
+    const fatia = (motivo) => truncadas.push({ de: new Date(de * 1000).toISOString().slice(0, 10), ate: new Date(ate * 1000).toISOString().slice(0, 10), ini: de, fim: ate, motivo });
     for (let pg = 0; pg < 50; pg++) {               /* teto de segurança: 50 páginas por fatia */
-      const lote = await _listarPedidosBruto(loja, orderStatus, de, ate, cursor, porAtualizacao);
+      let lote;
+      try { lote = await _listarPedidosBruto(loja, orderStatus, de, ate, cursor, porAtualizacao); }
+      catch (e) { if (!opts.tolerante) throw e; fatia('falhou: ' + String((e && e.message) || e).slice(0, 120)); break; }
       for (const p of (lote.lista || [])) {
         const sn = typeof p === 'string' ? p : (p && p.order_sn);
         if (sn && !vistos.has(sn)) { vistos.add(sn); todos.push(p); }
       }
-      if (!lote.more || !lote.cursor) break;
+      if (!lote.more) break;
+      if (!lote.cursor || cursores.has(lote.cursor)) { fatia(lote.cursor ? 'cursor repetido' : 'tem mais sem cursor'); break; }   /* (A266) */
+      cursores.add(lote.cursor);
       cursor = lote.cursor;
       /* Codex #19 r2: bater no teto de 50 páginas com `more` ainda true significa que a
          fatia foi TRUNCADA — e devolver a lista curta em silêncio faria a varredura
          concluir com menos cancelados do que existem, exatamente o tipo de número
          faltando que passa despercebido. Marca e deixa o chamador ver. */
-      if (pg === 49 && lote.more) {
-        truncadas.push({ de: new Date(de * 1000).toISOString().slice(0, 10), ate: new Date(ate * 1000).toISOString().slice(0, 10) });
-      }
+      if (pg === 49 && lote.more) fatia('teto de 50 paginas');
     }
   }
   if (truncadas.length) todos.truncado = truncadas;
@@ -270,6 +281,10 @@ async function _listarPedidosBruto(loja, orderStatus, timeFrom, timeTo, cursor, 
   const data = await response.json();
 
   if (data.error) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) erro: ${JSON.stringify(data)}`);
+  /* 17/12 (A266): HTTP de erro sem o erro no corpo (503 com `{}`) e resposta sem a lista NÃO são "nenhum pedido" */
+  const stL = Number(response.status) || 200;
+  if (stL < 200 || stL > 299) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) HTTP ${stL} sem resposta`);
+  if (!data.response || !Array.isArray(data.response.order_list)) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) sem a lista na resposta`);
   return {
     lista: data.response?.order_list || [],
     more: !!data.response?.more,

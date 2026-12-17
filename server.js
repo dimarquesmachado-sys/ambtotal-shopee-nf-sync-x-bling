@@ -1150,14 +1150,19 @@ app.get('/:loja/interno/cancelados', resolverLoja, async (req, res) => {
        pesado já está resolvido — janela fatiada de 15 em 15 dias, cada fatia paginada —,
        então 400 dias são ~27 fatias: minutos de execução, mesmo desenho. */
     const dias = Math.max(1, Math.min(400, Number(req.query.dias) || 30));
-    const lista = await shopee.listarPedidosPorStatus(req.loja, 'CANCELLED', dias);
+    /* 17/12/2026 (Codex A266): ?ini=&fim= (epoch s) refaz SÓ um trecho que veio incompleto; e a fatia que falhar vira trecho
+       incompleto em `truncado` (com o motivo) — o que veio das outras fatias vale */
+    const ini = Number(req.query.ini) > 0 ? Number(req.query.ini) : null, fim = Number(req.query.fim) > 0 ? Number(req.query.fim) : null;
+    if ((ini || fim) && !(ini && fim && fim > ini && fim - ini <= 400 * 86400)) return res.status(400).json({ ok: false, erro: 'ini e fim (epoch em segundos) juntos, fim > ini, até 400 dias' });
+    const lista = await shopee.listarPedidosPorStatus(req.loja, 'CANCELLED', dias, Object.assign({ tolerante: true }, ini ? { ini, fim } : {}));
     const sns = (lista || []).map(x => (typeof x === 'string' ? x : (x && (x.order_sn || x.orderSn)))).filter(Boolean);
     /* Codex #19 r2: se alguma fatia bateu no teto de páginas, a lista está INCOMPLETA —
        quem consome precisa saber, senão conclui "só isso de cancelado" e erra pra menos. */
     const truncado = (lista && lista.truncado) || null;
     res.json({ ok: true, loja: req.loja.key, dias, total: sns.length, order_sns: sns,
                truncado: truncado || undefined,
-               aviso: truncado ? 'lista INCOMPLETA: fatias truncadas no teto de páginas — rode com menos dias' : undefined });
+               completo: !truncado,
+               aviso: truncado ? 'lista INCOMPLETA: ' + truncado.length + ' trecho(s) sem cobertura (' + truncado.map(t => t.de + '..' + t.ate + ' ' + (t.motivo || '')).join('; ').slice(0, 200) + ') — refaça os trechos com ?ini=&fim=' : undefined });
   } catch (e) {
     res.status(500).json({ ok: false, erro: String(e.message || e).slice(0, 300) });
   }
