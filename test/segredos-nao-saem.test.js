@@ -142,6 +142,14 @@ async function fontes(get, rotulo) {
     /* chave errada e rota que não existe: nada volta do que veio na URL */
     semSentinela(await get('/amb/fbs/ext/estado?k=' + S.admin + 'x'), 'A › chave errada');
     semSentinela(await get('/nao-existe' + K), 'A › 404');
+    /* o 404 REPETE o caminho de quem pediu: a chave inteira colada no caminho por engano sai coberta… */
+    const r4 = await get('/' + S.admin + '/colada-no-caminho');
+    assert.ok(r4.st === 404 && /Cannot GET \/\*{19}\/colada-no-caminho/.test(r4.b), 'o 404 que repete o caminho tinha que sair com a chave coberta: ' + r4.b.slice(0, 300).replace(/S3NT-[^\s"&<]*/g, '«SEGREDO»'));
+    /* …e SEM ORÁCULO (Codex, 17/12): o COMEÇO da chave — o palpite de quem está de fora — volta como veio. Se a resposta
+       mudasse conforme o palpite acerta ou erra, dava pra descobrir a chave letra por letra. */
+    const palpite = '/apikey=' + S.admin.slice(0, 4) + '/' + S.admin.slice(0, 4);
+    const r5 = await get(palpite + '?k=' + S.admin.slice(0, 4));
+    assert.ok(r5.st === 404 && r5.b.indexOf('Cannot GET ' + palpite + '<') >= 0, 'o começo de uma chave refletido no 404 não pode ser coberto: ' + r5.b.slice(0, 300));
   }, semearRodadaAntiga);
   { const i = logA.indexOf(MARCA);
     assert.ok(i < 0, '[SEGREDO-NA-SAIDA] o log do servidor tem um segredo: …' + logA.slice(Math.max(0, i - 220), i).replace(/\n/g, ' ⏎ ') + '«aqui»'); }

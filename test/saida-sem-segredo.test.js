@@ -9,7 +9,9 @@
    2) o valor é trocado em todas as formas em que sai (puro, em URL, em JSON, em HTML), do MESMO tamanho em bytes, e o que
       não é segredo passa intacto — inclusive a data, o exemplo "?k=SUA_ADMIN_KEY" e o app key (público) do TikTok;
    3) os campos de token (access_token, refresh_token, client_secret), "Bearer …", "Basic …" e chave privada em PEM;
-   4) a chave CORTADA no meio de uma URL (o `.slice()` de quem montou a mensagem de erro);
+   4) SEM ORÁCULO (Codex, 17/12): na RESPOSTA nada depende de o palpite ser segredo — o começo de uma chave volta como
+      veio, senha de usuário e chave de menos de 16 não são procuradas, e a chave que a requisição trouxe é coberta seja
+      qual for; a mensagem de erro de rede (node-fetch) já NASCE sem a chave, antes de alguém fatiá-la;
    5) a resposta HTTP de verdade: corpo e cabeçalho cobertos, Content-Length valendo, o que não tem segredo sai byte a byte
       igual, binário só perde o valor exato, comprimido não é tocado, e a rota que entrega token de propósito;
    6) o log do processo (stdout e stderr);
@@ -27,7 +29,7 @@ const ADMIN = 'Abc123-chaveDoDono_9Z';
 const SYNC = 'sync+key/Com&Simbolo="1"';
 const ENV = {
   ADMIN_KEY: ADMIN, GBO_SHOPEE_SYNC_KEY: SYNC, AMB_BLING_CLIENT_SECRET: 'segredoDoCliente0001', EMAIL_PASS: 'Senh@DoEmail9', BLING_COOKIE: 'PHPSESSID=abcdef0123456789; outro=1',
-  GIRABKP_OPERADORES: 'ana:Senha#Forte2026, ze:1234 ,bia:outraSenha77', FRAGIL_USUARIOS_GOOD: 'leo:SenhaDoLeo#1', ADMIN_USER: 'diego-admin-2026',
+  GIRABKP_OPERADORES: 'ana:Senha#Forte2026, ze:1234 ,bia:outraSenha77', FRAGIL_USUARIOS_GOOD: 'leo:SenhaDoLeo#1;rui:SenhaBemComprida#2026', ADMIN_USER: 'diego-admin-2026',
   GOODBKP_QZ_PRIVKEY: '-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIVATE KEY-----',
   /* parecem, mas não são segredo */
   SHOPEE_KEY_VENCE: '2026-12-31', TOKEN_FILE: '/data/tokens-da-girassol.json', TIKTOK_APP_KEY: '6abcdefghij123', BLING_CLIENT_ID: 'clientid0123456789abcdef', AMB_SYNC_SHOPEE_PARTNER_ID: 'parceiro-1001-abc', PASSO_ATUAL: 'terceiro-passo-9',
@@ -43,7 +45,7 @@ function instalarDoZero(env, opcoes) { S._zerar(); avisos.length = 0; return S.i
 {
   for (const n of ['ADMIN_KEY', 'TOOLBOX_KEY', 'AMB_BLING_CLIENT_SECRET', 'BACKUP_GITHUB_TOKEN', 'EMAIL_PASS', 'GOODBKP_EMAIL_PASS', 'FRAGIL_ADMIN_PASSWORD', 'BLING_COOKIE', 'GOODBKP_QZ_PRIVKEY', 'CALLMEBOT_APIKEY', 'PONTO_SUPABASE_SERVICE_KEY', 'SESSION_SECRET_WMS', 'SINTEGRA_TOKEN', 'X_SENHA'])
     assert.ok(S.ehNomeDeSegredo(n), n + ' é nome de segredo');
-  for (const n of ['SHOPEE_KEY_VENCE', 'TOKEN_FILE', 'ML_TOKEN_FILE', 'TIKTOK_APP_KEY', 'BLING_CLIENT_ID', 'AMB_SYNC_SHOPEE_PARTNER_ID', 'SHOPEE_LOJA_KEY', 'TOKEN_POLITICA_AMB_ML', 'ML_TOKEN_TTL_MIN', 'PASSO_ATUAL', 'COMPASSO', 'SUPABASE_URL', 'ADMIN_USER', 'PORT', 'TZ'])
+  for (const n of ['SHOPEE_KEY_VENCE', 'TOKEN_FILE', 'ML_TOKEN_FILE', 'TIKTOK_APP_KEY', 'BLING_CLIENT_ID', 'AMB_SYNC_SHOPEE_PARTNER_ID', 'SHOPEE_LOJA_KEY', 'TOKEN_POLITICA_AMB_ML', 'ML_TOKEN_TTL_MIN', 'LIXAS_IA_API_KEY_VAR', 'PASSO_ATUAL', 'COMPASSO', 'SUPABASE_URL', 'ADMIN_USER', 'PORT', 'TZ'])
     assert.ok(!S.ehNomeDeSegredo(n), n + ' NÃO é segredo (só parece, ou nem isso)');
   for (const v of ['Abc123-x', 'abcdefgh1', 'abcdefghijklmnop', 'Senha#Forte2026']) assert.ok(S.forte(v), JSON.stringify(v) + ' dá pra proteger');
   for (const v of ['', 'abc', 'girassol', 'ABCDEFGHIJ', '1234567890', '2026-12-31', '12345678901234567890', 'true']) assert.ok(!S.forte(v), JSON.stringify(v) + ' NÃO dá pra trocar na saída (acertaria dado legítimo)');
@@ -51,8 +53,9 @@ function instalarDoZero(env, opcoes) { S._zerar(); avisos.length = 0; return S.i
   const r = instalarDoZero(ENV);
   assert.strictEqual(r.ativo, true);
   assert.deepStrictEqual(r.fracas, ['FRACA_KEY'], 'só a variável com cara de senha e valor fraco é dita pelo nome (liga/desliga e número não): ' + r.fracas);
-  /* ADMIN, SYNC, client secret, senha do email, cookie, 3 senhas fortes de usuário (ana, bia, leo), e a chave privada nas duas formas */
-  assert.strictEqual(r.valores, 10, 'valores protegidos: ' + r.valores);
+  assert.deepStrictEqual(r.curtas, ['EMAIL_PASS'], 'a variável de 8 a 15 caracteres (coberta só no log) é dita pelo nome: ' + r.curtas);
+  /* ADMIN, SYNC, client secret, senha do email, cookie, 4 senhas fortes de usuário (ana, bia, leo, rui), e a chave privada nas duas formas */
+  assert.strictEqual(r.valores, 11, 'valores protegidos: ' + r.valores);
 }
 
 /* ── 2) o valor, em todas as formas; do mesmo tamanho; e o que não é segredo intacto ── */
@@ -60,14 +63,18 @@ function instalarDoZero(env, opcoes) { S._zerar(); avisos.length = 0; return S.i
   instalarDoZero(ENV);
   const limpo = '{"pedido":"2000020202075236","vence":"2026-12-31","app":"6abcdefghij123","cid":"clientid0123456789abcdef","arq":"/data/tokens-da-girassol.json","dica":"use /x?id=1&k=SUA_ADMIN_KEY","ze":"1234","fraca":"girassol","pin":"1234567890","adm":"diego-admin-2026","passo":"terceiro-passo-9"}';
   assert.strictEqual(S.mascararTexto(limpo), limpo, 'o que não é segredo (data, app key, client id, caminho, o exemplo, senha fraca, número) passa INTACTO');
-  const formas = [ADMIN, SYNC, encodeURIComponent(SYNC), JSON.stringify(SYNC).slice(1, -1), SYNC.replace(/&/g, '&amp;').replace(/"/g, '&quot;'), 'segredoDoCliente0001', 'Senh@DoEmail9', 'PHPSESSID=abcdef0123456789; outro=1', 'Senha#Forte2026', 'outraSenha77', 'SenhaDoLeo#1'];
-  for (const f of formas) {
+  const longas = [ADMIN, SYNC, encodeURIComponent(SYNC), JSON.stringify(SYNC).slice(1, -1), SYNC.replace(/&/g, '&amp;').replace(/"/g, '&quot;'), 'segredoDoCliente0001', 'PHPSESSID=abcdef0123456789; outro=1'];
+  const soNoLog = ['Senh@DoEmail9', 'Senha#Forte2026', 'outraSenha77', 'SenhaDoLeo#1', 'SenhaBemComprida#2026'];   /* a chave de menos de 16 e as senhas de usuário (até a comprida) */
+  for (const f of longas.concat(soNoLog)) {
     const antes = 'antes [' + f + '] depois — ação';
     const depois = S.mascararTexto(antes);
     assert.ok(!depois.includes(f), 'a forma ' + JSON.stringify(f.slice(0, 6) + '…') + ' saiu inteira');
     assert.strictEqual(depois, 'antes [' + '*'.repeat(Buffer.byteLength(f)) + '] depois — ação', 'troca por asteriscos do mesmo tamanho, sem mexer no resto');
     assert.strictEqual(Buffer.byteLength(depois), Buffer.byteLength(antes), 'o tamanho em bytes não muda (o Content-Length já calculado continua valendo)');
   }
+  /* na RESPOSTA: o valor de 16+ é coberto do mesmo jeito; o de menos de 16 e a senha de usuário não são procurados */
+  for (const f of longas) assert.strictEqual(S.mascararTexto('antes [' + f + '] depois', 'resposta'), 'antes [' + '*'.repeat(Buffer.byteLength(f)) + '] depois', 'na resposta, o valor de 16+ sai coberto: ' + f.slice(0, 6) + '…');
+  for (const f of soNoLog) assert.strictEqual(S.mascararTexto('antes [' + f + '] depois', 'resposta'), 'antes [' + f + '] depois', 'na resposta, isto não é procurado (viraria oráculo de senha): ' + f);
   /* a chave privada: a forma com \n escrito e a com a quebra de verdade */
   const pem = ENV.GOODBKP_QZ_PRIVKEY;
   assert.ok(!S.mascararTexto('x ' + pem + ' y').includes('MIIEvQ'), 'a chave privada (com \\n escrito) saiu');
@@ -109,22 +116,38 @@ function instalarDoZero(env, opcoes) { S._zerar(); avisos.length = 0; return S.i
     assert.strictEqual(S.mascararTexto(fica), fica, 'não é campo de token e tem que ficar: ' + fica);
 }
 
-/* ── 4) a chave cortada no meio da URL ── */
+/* ── 4) SEM ORÁCULO: na resposta, nada depende de o palpite ser (começo de) segredo ── */
 {
   instalarDoZero(ENV);
-  const cortes = [
-    'Shopee (request to https://s.onrender.com/girassol/interno/cancelados?dias=1&k=' + encodeURIComponent(SYNC).slice(0, 12) + ') — vale o que veio do Bling',
-    '[VENDAS-SYNC] fase shopee_direto falhou: request to https://s/x?horas=168&k=' + ADMIN.slice(0, 9),
-    '{"erro":"request to https://api.x/y?key=' + ADMIN.slice(0, 5) + '"}',
-    'https://api.callmebot.com/whatsapp.php?phone=1&apikey=' + ADMIN.slice(0, 7) + '&text=oi',
-  ];
-  for (const c of cortes) {
-    const d = S.mascararTexto(c);
-    assert.ok(/[?&](k|key|apikey)=\*{3,}(\)|"|&|$)/.test(d), 'o começo da chave, cortado numa URL, tinha que ser coberto: ' + d);
-    assert.strictEqual(d.length, c.length);
+  /* o COMEÇO de uma chave, de qualquer tamanho, depois de ?k= / key= / apikey= ou solto: volta como veio — em resposta e
+     em log. (A 1ª versão cobria o começo: pedindo /apikey=Abc e olhando o asterisco, dava pra achar a chave letra por letra.) */
+  for (const chave of [ADMIN, encodeURIComponent(SYNC)]) {
+    for (let n = 1; n < chave.length; n++) {
+      for (const molde of ['<pre>Cannot GET /apikey=@</pre>', '{"erro":"request to https://api.x/y?key=@"}', '/x?k=@', 'Shopee (request to https://s.onrender.com/girassol/interno/cancelados?dias=1&k=@) — vale o que veio do Bling', '@']) {
+        const t = molde.replace('@', chave.slice(0, n));
+        assert.strictEqual(S.mascararTexto(t, 'resposta'), t, 'começo de chave (' + n + ' de ' + chave.length + ') não pode mudar a resposta: ' + molde);
+        assert.strictEqual(S.mascararTexto(t), t, 'nem o log: não existe cobertura de começo de chave');
+      }
+    }
   }
-  for (const fica of ['/embarcar/status?empresa=amb&k=SUA_ADMIN_KEY', '/x?k=ab', '/x?pack=' + ADMIN.slice(0, 4), '/x?k=outraCoisaQualquer'])
-    assert.strictEqual(S.mascararTexto(fica), fica, 'isto não é começo de chave nenhuma e fica: ' + fica);
+  /* palpite de senha de usuário ou de chave curta refletido (o 404 repete o caminho): a resposta é a MESMA pro palpite
+     certo e pro errado */
+  for (const palpite of ['Senha#Forte2026', 'outraSenha77', 'SenhaDoLeo#1', 'SenhaBemComprida#2026', 'Senh@DoEmail9', 'palpiteErrado#2026']) {
+    const t = '<pre>Cannot GET /' + palpite + '</pre> {"usuario":"' + palpite + '"}';
+    assert.strictEqual(S.mascararTexto(t, 'resposta'), t, 'palpite refletido não muda a resposta: ' + palpite);
+  }
+  for (const fica of ['/embarcar/status?empresa=amb&k=SUA_ADMIN_KEY', '/x?k=ab', '/x?k=outraCoisaQualquer', 'https://www.amazon.com.br/s?k=banqueta+infantil&token=abc123def456', 'fetch(`/api/x?k=${encodeURIComponent(chave)}&token=${t}`)']) {
+    assert.strictEqual(S.mascararTexto(fica, 'resposta'), fica, 'isto não é segredo e fica: ' + fica);
+    assert.strictEqual(S.mascararTexto(fica), fica, 'idem no log: ' + fica);
+  }
+
+  /* a mensagem de erro de rede: o valor do parâmetro que é chave some pelo NOME dele (seja qual for o valor); o resto fica */
+  assert.strictEqual(S.limparMensagemDeRede('request to https://s.onrender.com/amb/interno/etiqueta?rapido=1&k=qualquerCoisa&order_sn=2512ABC failed, reason: socket hang up'),
+    'request to https://s.onrender.com/amb/interno/etiqueta?rapido=1&k=*** failed, reason: socket hang up'.replace('&k=***', '&k=***&order_sn=2512ABC'), 'k= coberto, o pedido continua pra diagnóstico');
+  assert.strictEqual(S.limparMensagemDeRede('invalid json response body at https://x/y?token=1234&apikey=7654321&sign=abc&pagina=2 reason: Unexpected token <'), 'invalid json response body at https://x/y?token=***&apikey=***&sign=***&pagina=2 reason: Unexpected token <');
+  assert.strictEqual(S.limparMensagemDeRede('request to https://api.telegram.org/bot' + ADMIN + '/sendMessage failed'), 'request to https://api.telegram.org/bot' + '*'.repeat(21) + '/sendMessage failed', 'o valor conhecido (16+) fora de parâmetro também não nasce na mensagem');
+  assert.strictEqual(S.limparMensagemDeRede('network timeout at: https://x/y?pagina=2&limite=100'), 'network timeout at: https://x/y?pagina=2&limite=100', 'mensagem sem chave nasce igual');
+  assert.strictEqual(S.limparMensagemDeRede(undefined), undefined);
 }
 
 /* ── 5) a resposta HTTP de verdade ── */
@@ -132,8 +155,8 @@ async function comServidor(manipulador, fn) {
   const srv = http.createServer((req, res) => { S.protegerResposta(res, req); manipulador(req, res); });
   await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
   const porta = srv.address().port;
-  const pedir = (caminho) => new Promise((ok, erro) => {
-    http.get({ host: '127.0.0.1', port: porta, path: caminho, agent: false }, (r) => { const p = []; r.on('data', (d) => p.push(d)); r.on('end', () => ok({ status: r.statusCode, headers: r.headers, corpo: Buffer.concat(p) })); r.on('error', erro); }).on('error', erro);
+  const pedir = (caminho, headers) => new Promise((ok, erro) => {
+    http.get({ host: '127.0.0.1', port: porta, path: caminho, agent: false, headers: headers || {} }, (r) => { const p = []; r.on('data', (d) => p.push(d)); r.on('end', () => ok({ status: r.statusCode, headers: r.headers, corpo: Buffer.concat(p) })); r.on('error', erro); }).on('error', erro);
   });
   try { return await fn(pedir); } finally { await new Promise((ok) => srv.close(ok)); }
 }
@@ -172,6 +195,8 @@ async function comServidor(manipulador, fn) {
     if (u === '/token-de-proposito') { S.liberarTokens(res); res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ ok: true, access: 'tokenRENOVADO_AMB_006', access_token: 'tokenRENOVADO_AMB_006', admin: ADMIN })); }
     if (u === '/token-sem-pedir') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ token: 'tokenRENOVADO_AMB_006' })); }
     if (u === '/vazio') { res.writeHead(204); return res.end(); }
+    if (u === '/eco') { const k = new URL(req.url, 'http://x').searchParams.get('k'); res.setHeader('Content-Type', 'application/json'); res.setHeader('X-Voce-Pediu', req.url); return res.end(JSON.stringify({ voce_pediu: req.url, link: '/arquivo?nome=a.zip&k=' + encodeURIComponent(k || ''), solta: k, do_header: req.headers['x-admin-key'] || null, interna: req.headers['x-internal-key'] || null, sessao: String(req.headers.authorization || '').replace(/^Bearer /, '') })); }
+    if (u.indexOf('/reflete/') === 0) { res.statusCode = 404; res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end('<pre>Cannot GET ' + decodeURIComponent(u) + '</pre>'); }
     if (u === '/estranho') { res.setHeader('Content-Type', 'text/plain'); res.write(new Uint8Array(Buffer.from('k=' + ADMIN + ' '))); return res.end(String(12345)); }
     res.writeHead(404); res.end('nao');
   }, async (pedir) => {
@@ -210,6 +235,35 @@ async function comServidor(manipulador, fn) {
     assert.ok(!r.corpo.includes('tokenRENOVADO'), 'sem a liberação, o token do disco não sai nem em campo com outro nome: ' + r.corpo);
 
     r = await pedir('/vazio'); assert.strictEqual(r.status, 204);
+
+    /* a chave que a REQUISIÇÃO trouxe não volta — seja a certa, a errada ou um palpite (não olha segredo nenhum) */
+    for (const chave of ['palpiteQualquer-123', 'Chave#Curta1 +x', ADMIN]) {
+      r = await pedir('/eco?a=1&k=' + encodeURIComponent(chave) + '&q=outroValor-456');
+      const txt = r.corpo.toString('utf8');
+      assert.ok(!txt.includes(chave) && !txt.includes(encodeURIComponent(chave)) && !String(r.headers['x-voce-pediu']).includes(encodeURIComponent(chave)), 'a chave que veio em ?k= voltou na resposta (' + chave.slice(0, 5) + '…): ' + txt + ' | ' + r.headers['x-voce-pediu']);
+      const j2 = JSON.parse(txt);
+      assert.ok(/^\/eco\?a=1&k=\*+&q=outroValor-456$/.test(j2.voce_pediu) && /^\/arquivo\?nome=a\.zip&k=\*+$/.test(j2.link) && /^\*+$/.test(j2.solta), 'coberta onde aparece (na URL repetida, no link montado e solta); o resto igual: ' + txt);
+    }
+    /* a chave codificada de outro jeito por quem chamou (%76 = v, %21 = !): a forma CRUA, como veio na URL, também não volta */
+    r = await pedir('/eco?k=Cha%76e%21Curta1');
+    { const j4 = JSON.parse(r.corpo.toString('utf8'));
+      assert.ok(j4.voce_pediu === '/eco?k=' + '*'.repeat(16) && /^\*{12}$/.test(j4.solta) && j4.link === '/arquivo?nome=a.zip&k=' + '*'.repeat(12) && r.headers['x-voce-pediu'] === '/eco?k=' + '*'.repeat(16), 'a forma crua (como veio) e a decodificada: ' + r.corpo + ' | ' + r.headers['x-voce-pediu']); }
+    r = await pedir('/eco?key=' + encodeURIComponent('vindaEmKey-0001'), { 'x-admin-key': 'vindaNoHeader-789', 'x-internal-key': 'internaNoHeader-55', Authorization: 'Bearer sessaoDoUsuario-123456' });
+    { const j3 = JSON.parse(r.corpo.toString('utf8'));
+      assert.ok(/^\*+$/.test(j3.do_header) && /^\*+$/.test(j3.interna) && /^\/eco\?key=\*+$/.test(j3.voce_pediu), 'x-admin-key, x-internal-key e ?key= também são lugar de chave: ' + r.corpo);
+      assert.strictEqual(j3.sessao, 'sessaoDoUsuario-123456', 'o token de SESSÃO (Authorization) não é chave de serviço: a tela que devolve a própria sessão continua funcionando'); }
+    r = await pedir('/eco?q=naoSouChave-12345&pagina=k=naoSouChave-12345');
+    assert.ok(JSON.parse(r.corpo.toString('utf8')).voce_pediu === '/eco?q=naoSouChave-12345&pagina=k=naoSouChave-12345', 'parâmetro que não é chave volta como veio: ' + r.corpo);
+    r = await pedir('/eco?k=curta1');
+    assert.ok(JSON.parse(r.corpo.toString('utf8')).solta === 'curta1', 'valor curto demais (acertaria texto legítimo da página) não é trocado');
+
+    /* o 404 que repete o caminho: palpite de senha de usuário / chave curta volta IGUAL pro certo e pro errado (sem oráculo) */
+    for (const palpite of ['Senha#Forte2026', 'SenhaBemComprida#2026', 'Senh@DoEmail9', 'palpiteErrado#2026', ADMIN.slice(0, 12), 'apikey=' + ADMIN.slice(0, 7)]) {
+      r = await pedir('/reflete/' + encodeURIComponent(palpite));
+      assert.strictEqual(r.corpo.toString('utf8'), '<pre>Cannot GET /reflete/' + palpite + '</pre>', 'o palpite refletido não pode mudar a resposta: ' + palpite);
+    }
+    r = await pedir('/reflete/' + encodeURIComponent(ADMIN));
+    assert.strictEqual(r.corpo.toString('utf8'), '<pre>Cannot GET /reflete/' + '*'.repeat(21) + '</pre>', 'a chave INTEIRA de 16+ colada no caminho por engano sai coberta (confirmar exige já ter a chave toda)');
     r = await pedir('/estranho');
     assert.ok(r.corpo.toString() === 'k=' + '*'.repeat(21) + ' 12345', 'Uint8Array e texto curto: ' + r.corpo);
   });
@@ -221,6 +275,32 @@ async function comServidor(manipulador, fn) {
   assert.ok(avisos.some((l) => /⚠ GET \/token-sem-pedir ia devolver amb\/bling-tokens\.json › access_token — troquei/.test(l)), 'aviso do token do disco diz o arquivo e o campo');
   assert.ok(!avisos.join('').includes(ADMIN) && !avisos.join('').includes('tokenRENOVADO'), 'o aviso nunca leva o valor');
   assert.strictEqual(avisos.filter((l) => l.includes('GET /pedacos ia devolver ADMIN_KEY —')).length, 1, 'a mesma rota com o mesmo segredo avisa uma vez só: ' + avisos.filter((l) => l.includes('/pedacos')).join(''));
+
+  /* ── 4b) o erro de rede de verdade (node-fetch), onde ele existe: a mensagem já NASCE sem a chave ── */
+  let nodeFetch = null;
+  try { nodeFetch = require('node-fetch'); } catch (e) { /* serviço sem node-fetch (usa o fetch do Node, que não escreve a URL no erro) */ }
+  if (nodeFetch) {
+    const url = 'http://127.0.0.1:1/amb/interno/etiqueta?rapido=1&k=' + encodeURIComponent(SYNC) + '&order_sn=2512ABC&key=curta1A&apikey=7654321';
+    const e1 = await nodeFetch(url, { timeout: 5000 }).then(() => null, (e) => e);
+    assert.ok(e1 && e1.name === 'FetchError' && e1.type === 'system' && e1.code === 'ECONNREFUSED', 'o erro continua sendo o FetchError de sempre (nome, tipo, código): ' + (e1 && e1.name + ' ' + e1.type + ' ' + e1.code));
+    assert.ok(e1.message.indexOf('request to http://127.0.0.1:1/amb/interno/etiqueta?rapido=1&k=***&order_sn=2512ABC&key=***&apikey=*** failed, reason: ') === 0, 'a mensagem nasce sem o valor das chaves (pelo NOME do parâmetro: a conhecida, a curta e a de número), com o resto pra diagnóstico: ' + e1.message);
+    for (const corte of [60, 80, 100, 120]) assert.ok(!/k=[^*&]/.test(e1.message.slice(0, corte)) && !e1.message.slice(0, corte).includes('sync'), 'fatiada em ' + corte + ', a mensagem não tem começo de chave: ' + e1.message.slice(0, corte));
+    assert.ok(!String(e1.stack).includes('curta1A') && !String(e1.stack).includes(encodeURIComponent(SYNC)) && /^FetchError: request to http/.test(String(e1.stack)), 'a pilha do erro também nasce limpa: ' + String(e1.stack).split('\n')[0]);
+    assert.ok(Object.keys(e1).includes('message') && JSON.parse(JSON.stringify(e1)).message === e1.message, 'a mensagem continua sendo propriedade comum do erro (quem serializa o erro vê a mesma coisa)');
+    e1.message = 'trocada por quem tratou'; assert.strictEqual(e1.message, 'trocada por quem tratou', 'e quem trata o erro ainda pode trocar a mensagem');
+    /* o corpo que não é JSON (a página de erro do provedor durante um deploy): a mensagem também leva a URL */
+    const srvJson = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<html>502 Bad Gateway</html>'); });
+    await new Promise((ok) => srvJson.listen(0, '127.0.0.1', ok));
+    try {
+      const base = 'http://127.0.0.1:' + srvJson.address().port + '/magalu/pedidos-do-dia?empresa=amb&k=';
+      const resp = await nodeFetch(base + ADMIN + '&desde=2026-12-01');
+      const e2 = await resp.json().then(() => null, (e) => e);
+      assert.ok(e2 && e2.type === 'invalid-json' && e2.message.indexOf('invalid json response body at ' + base + '***&desde=2026-12-01 reason: ') === 0, 'erro de leitura do corpo: ' + (e2 && e2.message));
+    } finally { await new Promise((ok) => srvJson.close(ok)); }
+    /* a chave no CAMINHO (o bot do Telegram): o valor conhecido de 16+ */
+    const e3 = await nodeFetch('http://127.0.0.1:1/bot' + ADMIN + '/sendMessage', { timeout: 5000 }).then(() => null, (e) => e);
+    assert.ok(e3 && !e3.message.includes(ADMIN) && e3.message.includes('/bot' + '*'.repeat(21) + '/sendMessage'), 'chave no caminho da URL: ' + (e3 && e3.message));
+  }
 
   /* nada aqui dentro derruba uma resposta: pedaço de tipo que não é texto nem Buffer passa como veio */
   { const falso = { setHeader() {}, writeHead() {}, write(c) { this.w = c; return true; }, end(c) { this.e = c; } };
@@ -234,7 +314,9 @@ async function comServidor(manipulador, fn) {
   { const r = instalarDoZero(Object.assign({ SEGREDOS_SAIDA: 'desligado' }, ENV));
     assert.strictEqual(r.ativo, false);
     assert.strictEqual(S.mascararTexto('k=' + ADMIN), 'k=' + ADMIN, 'desligado: sai como está');
-    await comServidor((req, res) => { res.end('k=' + ADMIN); }, async (pedir) => { assert.strictEqual((await pedir('/x')).corpo.toString(), 'k=' + ADMIN); }); }
+    await comServidor((req, res) => { res.end('k=' + ADMIN + ' ' + req.url); }, async (pedir) => { assert.strictEqual((await pedir('/x?k=' + ADMIN)).corpo.toString(), 'k=' + ADMIN + ' /x?k=' + ADMIN); });
+    assert.strictEqual(S.limparMensagemDeRede('request to https://s/x?k=' + ADMIN + ' failed'), 'request to https://s/x?k=' + ADMIN + ' failed', 'desligado: a mensagem de erro de rede nasce como sempre nasceu');
+    if (nodeFetch) { const e4 = await nodeFetch('http://127.0.0.1:1/x?k=' + ADMIN, { timeout: 5000 }).then(() => null, (e) => e); assert.ok(e4 && e4.message.includes('k=' + ADMIN), 'desligado: o erro do node-fetch também'); } }
 
   /* ── 6) o log do processo: noutro processo, pra ler o que saiu de verdade no stdout e no stderr ── */
   const filho = spawnSync(process.execPath, ['-e', `
@@ -262,5 +344,5 @@ async function comServidor(manipulador, fn) {
   assert.ok(/\[segredos\] ⚠ GET \/\*{21}\/colada-no-caminho ia devolver ADMIN_KEY/.test(filho.stderr), 'a chave colada no CAMINHO da requisição não sai no próprio aviso: ' + filho.stderr);
 
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log('ok — nenhum segredo sai: valor de variável (em URL, JSON, HTML), senha de usuário, token do disco, campo de token, Bearer/Basic, chave cortada em URL — em resposta (corpo e cabeçalho, mesmo tamanho) e em log; o resto passa intacto');
+  console.log('ok — nenhum segredo sai: valor de variável (em URL, JSON, HTML), token do disco, campo de token, Bearer/Basic e a chave que a requisição trouxe — em resposta (corpo e cabeçalho, mesmo tamanho), sem oráculo de palpite; tudo isso e as senhas de usuário no log; a mensagem de erro de rede' + (nodeFetch ? '' : ' (sem node-fetch aqui)') + ' nasce sem chave; o resto passa intacto');
 })().catch((e) => { console.error('FALHOU:', e && (e.stack || e.message)); process.exit(1); });
