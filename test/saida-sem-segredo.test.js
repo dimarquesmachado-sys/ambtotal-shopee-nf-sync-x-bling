@@ -247,6 +247,9 @@ async function comServidor(manipulador, fn) {
     const res = { setHeader() {}, writeHead() {}, write() {}, end() {} };
     S.protegerResposta(res, { method: 'GET', url: '/rota/que/vaza?k=' + process.env.ADMIN_KEY });
     res.end('{"k":"' + process.env.ADMIN_KEY + '"}');
+    const res2 = { setHeader() {}, writeHead() {}, write() {}, end() {} };
+    S.protegerResposta(res2, { method: 'GET', url: '/' + process.env.ADMIN_KEY + '/colada-no-caminho' });
+    res2.end('Cannot GET /' + process.env.ADMIN_KEY);
   `], { encoding: 'utf8', env: { PATH: process.env.PATH, ADMIN_KEY: ADMIN, DINAMICO: 'tokenQueNinguemRegistrou99', FRACA_KEY: 'girassol' } });
   const saiu = filho.stdout + '\n' + filho.stderr;
   assert.strictEqual(filho.status, 0, 'o processo do log falhou: ' + saiu);
@@ -256,6 +259,7 @@ async function comServidor(manipulador, fn) {
   assert.ok(/\[segredos\] saída protegida: 1 valor/.test(filho.stdout), 'o boot diz quantos valores protege: ' + filho.stdout);
   assert.ok(/\[segredos\] ⚠ curto ou simples demais[^\n]*FRACA_KEY/.test(saiu) && !saiu.includes('girassol'), 'a variável fraca é dita pelo NOME, nunca pelo valor');
   assert.ok(/\[segredos\] ⚠ GET \/rota\/que\/vaza ia devolver ADMIN_KEY — troquei por asteriscos/.test(filho.stderr), 'a troca numa resposta deixa o rastro: a rota (sem o ?…) e o NOME da variável: ' + filho.stderr);
+  assert.ok(/\[segredos\] ⚠ GET \/\*{21}\/colada-no-caminho ia devolver ADMIN_KEY/.test(filho.stderr), 'a chave colada no CAMINHO da requisição não sai no próprio aviso: ' + filho.stderr);
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('ok — nenhum segredo sai: valor de variável (em URL, JSON, HTML), senha de usuário, token do disco, campo de token, Bearer/Basic, chave cortada em URL — em resposta (corpo e cabeçalho, mesmo tamanho) e em log; o resto passa intacto');

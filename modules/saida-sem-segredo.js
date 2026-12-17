@@ -286,8 +286,14 @@ function avisar(st, rotulos) {
   if ((estado.avisados.get(chave) || 0) > agora - 3600000) return;
   estado.avisados.set(chave, agora);
   if (estado.avisados.size > 500) estado.avisados.clear();
-  const linha = '[segredos] ⚠ ' + st.rota + ' ia devolver ' + rotulos.join(', ') + ' — troquei por asteriscos. Conserte a origem: resposta não leva segredo.\n';
-  try { (estado.escreverLog || process.stderr.write.bind(process.stderr))(linha); } catch (e) { /* sem log: a resposta segue */ }
+  let linha = '[segredos] ⚠ ' + st.rota + ' ia devolver ' + rotulos.join(', ') + ' — troquei por asteriscos. Conserte a origem: resposta não leva segredo.\n';
+  try {
+    /* o aviso vai pelo escritor CRU do log (não conta como troca, não entra em laço) — então é coberto aqui: o caminho da
+       requisição pode ser, ele mesmo, uma chave colada no lugar errado */
+    const r = cobrir(Buffer.from(linha, 'utf8'), false);
+    if (r) linha = r.buf.toString('utf8');
+    (estado.escreverLog || process.stderr.write.bind(process.stderr))(linha);
+  } catch (e) { /* sem log: a resposta segue */ }
 }
 
 function notarCabecalho(st, nome, valor) {
