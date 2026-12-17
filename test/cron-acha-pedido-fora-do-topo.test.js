@@ -80,13 +80,14 @@ const statusDe = (r, sn) => (r.detalhes.find((d) => d.order_sn === sn) || {}).st
     ok(js.every((c) => /dataInicial=\d{4}-\d{2}-\d{2}&dataFinal=\d{4}-\d{2}-\d{2}&limite=100/.test(c)), '  janela com datas e 100 por pagina');
   }
 
-  // ── achou cedo: nao pagina o resto ──────────────────────────────────────────────────────────────────────
+  // ── achou cedo: nao pagina o resto (so a seguinte, A258) ──────────────────────────────────────────────────────────────────────
   {
     shp.pendentes = ['261210G0KGMYJE'];
     bl.paginas = [cheia(0).slice(0, 99).concat([{ id: 7801, numeroLoja: '261210G0KGMYJE' }]), cheia(100), cheia(200)];
     bl.chamadas.length = 0;
     const r = await engine.cicloLoja(loja);
-    ok(statusDe(r, '261210G0KGMYJE') === 'sem_nf_bling' && janelas().length === 1, '  achou na 1a pagina: nao le as outras (' + janelas().length + ')');
+    /* 17/12 (Codex A258): achou na 1a pagina → le so mais UMA (a copia duplicada do pedido costuma cair ao lado), nunca o resto */
+    ok(statusDe(r, '261210G0KGMYJE') === 'sem_nf_bling' && janelas().length === 2, '  achou na 1a pagina: le so mais uma (a duplicada ao lado), nao as outras (' + janelas().length + ')');
   }
 
   // ── ⚠️ erro do Bling nao vira "nao encontrado" e a pagina nao e pulada ──────────────────────────────────
