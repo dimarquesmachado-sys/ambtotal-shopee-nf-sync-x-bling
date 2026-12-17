@@ -85,6 +85,14 @@ async function processarPedido(loja, orderSn, opts = {}) {
     return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'sucesso', detalhe: 'ja_arranjado' };
   }
 
+  if (prontidao.multiVolume) {
+    /* 17/12/2026 (auditoria do Codex A255): pedido com mais de um volume e nem todos organizados — não organiza sozinho (o
+       ship_order só com o order_sn não diz o pacote) e NÃO conclui: fica registrado pra conferir no Seller Center */
+    console.log(`[sync-engine][${loja.key}] ${orderSn} tem ${prontidao.volumes} volumes (${prontidao.organizados} organizado(s)): conferir no Seller Center`);
+    return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'multi_volume_conferir',
+             detalhe: prontidao.organizados + ' de ' + prontidao.volumes + ' volumes organizados — conferir e organizar no Seller Center' };
+  }
+
   if (!prontidao.pronto) {
     // Ainda nao esta READY_TO_SHIP (NF em validacao, alocando, etc).
     // NAO chama ship_order agora - sera tentado no proximo ciclo do cron.
