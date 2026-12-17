@@ -101,6 +101,12 @@ async function processarPedido(loja, orderSn, opts = {}) {
     });
   } catch (e) {
     const msg = String(e.message || '');
+    /* 17/12 (Codex A280): o ship_order foi e a resposta se perdeu — pode ter organizado. Não repete agora: o próximo ciclo
+       relê a prontidão (organizado vira sucesso; não organizado tenta de novo) */
+    if (e && e.incerto) {
+      console.log(`[sync-engine][${loja.key}] ${orderSn} ship_order com resultado incerto: confere no proximo ciclo`);
+      return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'envio_incerto', detalhe: msg.slice(0, 160) };
+    }
     // Erros de estado/timing que NAO sao falha real nossa - serao resolvidos no proximo ciclo.
     if (msg.includes('arranged') || msg.includes('already') || msg.includes('has been') ||
         msg.includes('not ready') || msg.includes('lack_of_invoice_data') || msg.includes('Pending invoice')) {
