@@ -3,6 +3,11 @@
 // Detecta pedidos Shopee em INVOICE_PENDING e sobe a NF-e autorizada do Bling.
 
 require('dotenv').config();
+/* 17/12/2026 — NENHUM SEGREDO SAI (modules/saida-sem-segredo.js): a rede da saída entra ANTES de qualquer módulo carregar,
+   pra valer também pro que cada um escreve no log ao subir. O dono: "Jamais pode entregar a admin key ou outras senhas."
+   Os tokens da Shopee e do Bling moram em <DATA_DIR>/<loja>/tokens-*.json — a rede relê esses arquivos a cada minuto. */
+const saidaSemSegredo = require('./modules/saida-sem-segredo');
+saidaSemSegredo.instalar({ pastasDeToken: [{ pasta: require('./modules/lojas').DATA_DIR, fundo: 1 }] });
 const express = require('express');
 const cron = require('node-cron');
 const crypto = require('crypto');
@@ -22,6 +27,7 @@ const fbsRaioX = require('./modules/fbs-raio-x');
 const fbsSondaTipos = require('./modules/fbs-sonda-tipos');
 
 const app = express();
+app.use((req, res, next) => { saidaSemSegredo.protegerResposta(res, req); next(); });   /* 17/12: corpo e cabeçalho de TODA resposta passam pela rede dos segredos */
 
 // ── Chave p/ rotas sensíveis (acessadas com ?k=CHAVE na URL) ─────────────────
 // Sem a env ADMIN_KEY configurada no Render, essas rotas ficam DESLIGADAS (404).
@@ -176,7 +182,10 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   try {
     const st = fbsNf.estadoAtual(req.loja);
-    const kq = encodeURIComponent(String(req.query.k || ''));
+    /* 17/12/2026 (o dono colou o JSON do estado do Magalu numa conversa e a chave dele estava no link do ZIP: "Tem q ajustar
+       essas configuracoes pra NUNCA LIBERAR A SENHA ADMIN KEY em nenhum acesso, teste, sonda, etc"): esta rota fazia o
+       mesmo — devolvia a chave de quem perguntou dentro de url_zip_saida/url_zip_entrada. O link agora sai SEM a chave;
+       quem baixa (a Toolbox, 2.1.30 em diante) põe a que ela já tem guardada. */
     const nomeSaida = st.arquivo_saida || null;
     const nomeEntrada = st.arquivo_entrada || null;
     res.json({
@@ -194,8 +203,8 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
       /* 16/12/2026 (Codex A240/A246): a falha da última rodada e o lote ilegível — a extensão mostra mesmo com zero novas */
       alerta: st.alerta || null,
       rodada: st.rodada || null,
-      url_zip_saida: nomeSaida ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeSaida) + '?k=' + kq) : null,
-      url_zip_entrada: nomeEntrada ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeEntrada) + '?k=' + kq) : null,
+      url_zip_saida: nomeSaida ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeSaida)) : null,
+      url_zip_entrada: nomeEntrada ? ('/' + req.loja.key + '/fbs/zip/' + encodeURIComponent(nomeEntrada)) : null,
       motivo: st.motivo
     });
   } catch (e) { res.status(500).json({ ok: false, erro: String(e.message || e) }); }
@@ -256,7 +265,8 @@ app.get('/:loja/fbs/sonda-tipos', resolverLoja, async (req, res) => {
 // Painel simples pra acionar/conferir na mão (igual espírito do Magalu).
 app.get('/:loja/fbs/painel', resolverLoja, (req, res) => {
   if (!fbsAuthOk(req)) return res.status(404).send('Not found');
-  const k = encodeURIComponent(String(req.query.k || ''));
+  /* 17/12/2026: a página saía com a chave escrita dentro (`const K="<a chave>"`) — quem salvasse ou colasse o HTML levava a
+     ADMIN_KEY junto. Agora o servidor não escreve a chave: o script lê a que já está na barra de endereço de quem abriu. */
   const loja = req.loja.key;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -274,7 +284,7 @@ Ao importar no Bling: <b>loja Shopee</b>, <b>unidade Shopee FULL</b>, <b>Lançar
 <div id="msg" class="t"></div>
 <div id="lista"></div>
 <script>
-const K="${k}", LOJA="${loja}";
+const K=encodeURIComponent(new URLSearchParams(location.search).get("k")||""), LOJA="${loja}";
 async function rodar(){
   document.getElementById('msg').textContent='Buscando na Shopee… (pode levar ~1 min, a tarefa demora a ficar pronta)';
   try{ const r=await fetch('/'+LOJA+'/fbs/rodar?k='+K); const j=await r.json();
@@ -347,7 +357,7 @@ app.get('/debug-env', (req, res) => {
     for (const s of sufixos) {
       const nome = p + s;
       const val = process.env[nome];
-      out[p][s] = val ? `OK (len=${val.length})` : 'AUSENTE/VAZIO';
+      out[p][s] = val ? 'OK' : 'AUSENTE/VAZIO';   /* 17/12: sem o tamanho — nem o comprimento de um segredo sai em resposta */
     }
   }
   // Lista todas as chaves de env que contem SYNC, pra pegar nomes com erro de digitacao
@@ -719,7 +729,7 @@ async function exchangeShopeeCode(loja, code, shopId) {
     .update(`${partnerId}${apiPath}${timestamp}`).digest('hex');
 
   const url = `${SHOPEE_BASE}${apiPath}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
-  const r = await fetch(url, {
+  const r = await shopee.fetchSemSegredoNoErro(url, {   /* 17/12: o erro de rede não leva a URL assinada */
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code, shop_id: parseInt(shopId), partner_id: partnerId })
