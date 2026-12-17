@@ -15,6 +15,37 @@ const { SHOPEE_BASE } = require('./lojas');
 // Forcamos IPv4 tambem (alguns hosts tem egress IPv6 instavel).
 const httpsAgent = new https.Agent({ keepAlive: false, family: 4 });
 
+/* 17/12/2026 — O TOKEN DA SHOPEE VAI NA URL, E A URL IA NA MENSAGEM DE ERRO.
+   Toda chamada à Shopee leva `…&access_token=<token>&shop_id=…&sign=<assinatura>` na URL (é o protocolo dela), e o
+   node-fetch escreve a URL INTEIRA no erro de rede: "request to https://partner.shopeemobile.com/…access_token=… failed",
+   "network timeout at: https://…", "Invalid response body while trying to fetch https://…". Essa mensagem subia até a
+   resposta das rotas (`erro: e.message`) e ia pro log — a sonda de 17/12 (o servidor de verdade, com sentinelas no lugar
+   dos tokens e a rede cortada) achou o token saindo em 52 rotas, inclusive nas /interno/* que o checkout chama e mostra.
+   O dono: "Jamais pode entregar a admin key ou outras senhas."
+   Agora o erro é limpo NA ORIGEM: o valor de access_token, refresh_token, sign e code vira *** (o resto da mensagem — o
+   caminho da API, o motivo — fica, que é o que o diagnóstico usa). A mensagem e a pilha são trocadas NO MESMO erro: o
+   tipo, o `code` e o que mais quem chamou confere continuam lá. */
+function semSegredoNaUrl(texto) {
+  return String(texto == null ? '' : texto).replace(/([?&](?:access_token|refresh_token|sign|partner_key|code)=)[^&\s"'<>)]+/g, '$1***');
+}
+function semSegredoNoErro(e) {
+  try {
+    if (e && typeof e.message === 'string') e.message = semSegredoNaUrl(e.message);
+    if (e && typeof e.stack === 'string') e.stack = semSegredoNaUrl(e.stack);
+  } catch (x) { /* erro congelado: segue como veio (a rede da saída ainda cobre) */ }
+  return e;
+}
+/* o fetch das chamadas à Shopee: o mesmo node-fetch, com o erro (de rede e de leitura do corpo) limpo */
+async function fetchSemSegredoNoErro(url, opcoes) {
+  let resp;
+  try { resp = await fetch(url, opcoes); } catch (e) { throw semSegredoNoErro(e); }
+  for (const metodo of ['json', 'text', 'buffer', 'arrayBuffer']) {
+    const original = resp[metodo];
+    if (typeof original === 'function') resp[metodo] = function () { return original.apply(resp, arguments).catch((e) => { throw semSegredoNoErro(e); }); };
+  }
+  return resp;
+}
+
 // fetch com retry para chamadas a Shopee. Resiliente a "Premature close",
 // ECONNRESET, socket hang up e timeouts. Tenta ate maxTentativas vezes.
 /* 17/12/2026 (auditoria do Codex A280: "escritas podem ser repetidas automaticamente após perda de resposta"): o mesmo
@@ -35,7 +66,7 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {
   let ultimoErro;
   for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
     try {
-      const resp = await fetch(url, {
+      const resp = await fetchSemSegredoNoErro(url, {
         agent: httpsAgent,
         timeout: 30000,
         headers: { 'Connection': 'close', ...(opcoes.headers || {}) },
@@ -62,6 +93,7 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {
       if (tentativa > 1) console.log(`[fetchShopeeComRetry] sucesso na tentativa ${tentativa}`);
       return json;
     } catch (e) {
+      semSegredoNoErro(e);   /* 17/12: nada daqui pra baixo (o log, o erro que sobe) leva a URL com o token */
       ultimoErro = e;
       const msg = String(e.message || '');
       const ehErroRede = msg.includes('Premature close') || msg.includes('ECONNRESET') ||
@@ -140,7 +172,7 @@ async function refreshShopeeToken(loja) {
     shop_id: parseInt(tokens.shop_id)
   };
 
-  const response = await fetch(url, {
+  const response = await fetchSemSegredoNoErro(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
@@ -266,7 +298,7 @@ async function _listarPedidosBruto(loja, orderStatus, timeFrom, timeTo, cursor, 
   ].filter(Boolean).join('&');
 
   const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
-  const response = await fetch(url);
+  const response = await fetchSemSegredoNoErro(url);
   const data = await response.json();
 
   if (data.error) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) erro: ${JSON.stringify(data)}`);
@@ -308,7 +340,7 @@ async function buscarDetalhesPedidos(loja, orderSnList) {
   ].join('&');
 
   const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
-  const response = await fetch(url);
+  const response = await fetchSemSegredoNoErro(url);
   const data = await response.json();
 
   if (data.error) throw new Error(`[${loja.key}] Shopee get_order_detail erro: ${JSON.stringify(data)}`);
@@ -353,7 +385,7 @@ async function uploadInvoice(loja, orderSn, xmlConteudo, chaveAcesso, numeroNf) 
   });
 
   const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
-  const response = await fetch(url, {
+  const response = await fetchSemSegredoNoErro(url, {
     method: 'POST',
     headers: form.getHeaders(),
     body: form
@@ -699,7 +731,7 @@ async function _docDownload(loja, orderSn, tipo, pkg) {
   const url = `${SHOPEE_BASE}${apiPath}?partner_id=${partnerId}&timestamp=${timestamp}&access_token=${tokens.access_token}&shop_id=${tokens.shop_id}&sign=${sign}`;
   const item = { order_sn: orderSn };
   if (pkg) item.package_number = pkg;
-  const resp = await fetch(url, {
+  const resp = await fetchSemSegredoNoErro(url, {
     method: 'POST', agent: httpsAgent, timeout: 60000,
     headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
     body: JSON.stringify({ shipping_document_type: tipo, order_list: [item] })
@@ -848,5 +880,7 @@ module.exports = {
   checarProntidaoEnvio,
   shipOrder,
   // 16/12/2026 (Codex A260): exposto pro teste da etiqueta inteira
-  _extraiEtiqueta
+  _extraiEtiqueta,
+  // 17/12/2026: o fetch e a limpeza do erro (a URL da Shopee leva o token) — o server.js usa na troca do code
+  fetchSemSegredoNoErro, semSegredoNaUrl
 };
