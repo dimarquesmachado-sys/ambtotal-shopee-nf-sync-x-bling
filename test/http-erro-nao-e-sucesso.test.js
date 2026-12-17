@@ -60,7 +60,8 @@ const pronto = pedido('READY_TO_SHIP', { fulfillment_status: 'LOGISTICS_READY', 
   sh.rotas = { [SP]: [200, JSON.stringify({ error: '', response: { info_needed: {} } })], [SHIP]: [503, '{}'] };
   erro = null; try { await shopee.shipOrder(loja, 'SN1'); } catch (e) { erro = e.message; }
   ok(erro && /HTTP 503/.test(erro), 'ship_order com 503 `{}`: falha (' + erro + ')');
-  ok(sh.chamadas.filter((c) => c === SHIP).length === 4, '  o 503 tenta de novo como a rede (4 vezes): ' + sh.chamadas.filter((c) => c === SHIP).length);
+  /* 17/12 (Codex A280): o ship_order e ESCRITA — 503 e resultado incerto (pode ter organizado): NAO repete (antes: 4 vezes) */
+  ok(sh.chamadas.filter((c) => c === SHIP).length === 1, '  o 503 na escrita nao repete (1 vez): ' + sh.chamadas.filter((c) => c === SHIP).length);
   /* o erro de negocio da Shopee continua chegando a quem chamou, mesmo com HTTP de erro */
   sh.rotas = { [SP]: [200, JSON.stringify({ error: '', response: { info_needed: {} } })], [SHIP]: [400, JSON.stringify({ error: 'logistics.order_already_arranged', message: 'already arranged' })] };
   erro = null; try { await shopee.shipOrder(loja, 'SN1'); } catch (e) { erro = e.message; }
@@ -72,7 +73,8 @@ const pronto = pedido('READY_TO_SHIP', { fulfillment_status: 'LOGISTICS_READY', 
   ok(!r && erro && registros.every((x) => x.status !== 'sucesso'), 'o motor com a NF em 503: erro, nenhum sucesso registrado (' + (erro || JSON.stringify(r)).slice(0, 80) + ')');
   sh.rotas = { [UP]: [200, JSON.stringify({ error: '', response: {} })], [DET]: [200, pronto], [SP]: [200, JSON.stringify({ error: '', response: { info_needed: {} } })], [SHIP]: [503, '{}'] };
   registros.length = 0; erro = null; r = null; try { r = await engine.processarPedido(loja, 'SN1'); } catch (e) { erro = e.message; }
-  ok(!r && erro && registros.filter((x) => x.status === 'sucesso').map((x) => x.etapa).join() === 'upload_invoice', 'NF aceita e organizar em 503: so a NF vira sucesso, o envio nao (' + registros.map((x) => x.etapa + ':' + x.status).join() + ')');
+  /* 17/12 (A280): o organizar incerto vira 'envio_incerto' (o proximo ciclo rele a prontidao) — continua sem sucesso do envio */
+  ok(r && r.status === 'envio_incerto' && registros.filter((x) => x.status === 'sucesso').map((x) => x.etapa).join() === 'upload_invoice', 'NF aceita e organizar em 503: so a NF vira sucesso, o envio fica incerto (' + (r && r.status) + ' ' + registros.map((x) => x.etapa + ':' + x.status).join() + ')');
 
   /* ═══ A253 — "nao sei" nao e "pronto" ═══ */
   sh.rotas = { [DET]: [503, '{}'] };

@@ -17,7 +17,21 @@ const httpsAgent = new https.Agent({ keepAlive: false, family: 4 });
 
 // fetch com retry para chamadas a Shopee. Resiliente a "Premature close",
 // ECONNRESET, socket hang up e timeouts. Tenta ate maxTentativas vezes.
-async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4) {
+/* 17/12/2026 (auditoria do Codex A280: "escritas podem ser repetidas automaticamente após perda de resposta"): o mesmo
+   retry das leituras cobria as ESCRITAS (organizar o envio, gerar documento, gravar a nota, gerar a NF do Full). Se a
+   Shopee recebeu e a conexão caiu antes da resposta, o comando ia de novo mais três vezes. Agora, na escrita
+   (`modo.escrita`), só repete o que com certeza NÃO foi processado: 429 (limite — a Shopee recusou) e o DNS que não
+   resolveu (EAI_AGAIN: nem conectou). Resultado incerto (resposta perdida, corpo vazio, 5xx, timeout) sobe com
+   `incerto: true` e NÃO repete — quem chamou relê o estado antes de escrever de novo (o motor relê a prontidão a cada ciclo;
+   a nota do pedido é lida antes de gravar). As leituras seguem com as tentativas de sempre. */
+const ESCRITAS_SHOPEE = new Set([
+  '/api/v2/logistics/ship_order',
+  '/api/v2/logistics/create_shipping_document',
+  '/api/v2/order/set_note',
+  '/api/v2/order/generate_fbs_invoices',
+]);
+const _naoChegou = (msg) => /EAI_AGAIN|^HTTP 429 /.test(msg);   /* (DNS que não resolveu e limite: o pedido não foi processado) */
+async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {}) {
   let ultimoErro;
   for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
     try {
@@ -56,6 +70,11 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4) {
                          msg.includes('resposta vazia') || msg.includes('EAI_AGAIN') ||
                          /^HTTP (5\d\d|429) /.test(msg);   // (15/12, A252) indisponível ou limite: tenta de novo
       console.log(`[fetchShopeeComRetry] tentativa ${tentativa}/${maxTentativas} falhou: ${msg}`);
+      if (modo.escrita && ehErroRede && !_naoChegou(msg)) {
+        const inc = new Error(`resultado incerto da escrita (nao repeti — releia o estado antes de tentar de novo): ${msg}`);
+        inc.incerto = true;
+        throw inc;
+      }
       if (!ehErroRede || tentativa === maxTentativas) {
         if (tentativa === maxTentativas) break;
         throw e; // erro nao-recuperavel: nao adianta repetir
@@ -174,7 +193,7 @@ async function shopeeApiCall(loja, apiPath, method = 'GET', body = null, extraQu
   const options = { method, headers: { 'Content-Type': 'application/json' } };
   if (body) options.body = JSON.stringify(body);
 
-  const data = await fetchShopeeComRetry(url, options);
+  const data = await fetchShopeeComRetry(url, options, 4, { escrita: ESCRITAS_SHOPEE.has(apiPath) });   /* 17/12 (A280) */
   return { ok: !data.error, data };
 }
 
