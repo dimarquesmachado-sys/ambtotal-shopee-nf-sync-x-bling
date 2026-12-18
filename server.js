@@ -1087,7 +1087,13 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
     // vendas" com ok:true — o consumidor trataria a mentira como verdade. Falhou a
     // 1a pagina: a resposta e ok:false. Falhou no meio: parcial:true. E o teto de
     // paginas subiu 6→20 (2.000 pedidos); se AINDA houver more, truncado:true.
+    /* 17/12/2026 (auditoria do Codex A265: "lista incompleta de vendas chega como completa, com valores inventados"):
+       · "tem mais" SEM cursor (ou o MESMO cursor de novo) encerrava a coleta calado → agora é truncado (parcial);
+       · pedido listado que o detalhe não devolveu sumia → vai em `faltando` (parcial);
+       · total ausente virava 0 e item sem quantidade virava 1 unidade a R$ 0 → agora fica null e o pedido vai com
+         `incompleto: [campos]` (o brinde com valor ZERO explícito continua 0). */
     const sns = [];
+    const cursoresVistos = new Set();
     let cursorD = '';
     let erroLista = null, truncado = false;
     for (let pg = 0; pg < 20; pg++) {
@@ -1100,7 +1106,8 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
       for (const o of (rl.data?.response?.order_list || [])) if (o && o.order_sn) sns.push(o.order_sn);
       if (!rl.data?.response?.more) break;
       cursorD = rl.data?.response?.next_cursor || '';
-      if (!cursorD) break;
+      if (!cursorD || cursoresVistos.has(cursorD)) { truncado = true; break; }   /* (A265) mais páginas sem como chegar nelas */
+      cursoresVistos.add(cursorD);
       if (pg === 19 && rl.data?.response?.more) truncado = true;
       await new Promise(s => setTimeout(s, 250));
     }
@@ -1109,33 +1116,47 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
     }
     // 2) detalhe em lotes de 50 — valor, comprador, hora e itens
     const pedidos = [];
+    const faltando = [];
     let lotesFalhos = 0;
+    const numOuNull = (x) => (x === undefined || x === null || x === '' || !isFinite(Number(x))) ? null : Number(x);
     for (let i = 0; i < sns.length; i += 50) {
       const lote = sns.slice(i, i + 50);
       const rd = await shopee.shopeeApiCall(req.loja, '/api/v2/order/get_order_detail', 'GET', null,
         `order_sn_list=${encodeURIComponent(lote.join(','))}&response_optional_fields=buyer_username,total_amount,item_list,create_time,order_status`);
       if (!rd.ok) lotesFalhos++;   // Codex PR#1: lote perdido não some calado — vira parcial:true
+      const vieram = new Set();
       for (const ped of (rd.ok ? (rd.data?.response?.order_list || []) : [])) {
         if (!ped || !ped.order_sn) continue;
-        pedidos.push({
+        vieram.add(String(ped.order_sn));
+        const incompleto = [];
+        const total = numOuNull(ped.total_amount);
+        if (total == null) incompleto.push('total');
+        if (!Array.isArray(ped.item_list) || !ped.item_list.length) incompleto.push('itens');
+        const itens = (Array.isArray(ped.item_list) ? ped.item_list : []).map((it, ix) => {
+          const qtd = numOuNull(it && (it.model_quantity_purchased != null ? it.model_quantity_purchased : it.quantity_purchased));
+          const valor = numOuNull(it && (it.model_discounted_price != null ? it.model_discounted_price : it.model_original_price));
+          if (qtd == null || qtd <= 0) incompleto.push('item' + (ix + 1) + '.qtd');
+          if (valor == null) incompleto.push('item' + (ix + 1) + '.valor');
+          return { sku: String((it && (it.model_sku || it.item_sku)) || '').trim(), qtd: (qtd != null && qtd > 0) ? qtd : null, valor };
+        });
+        pedidos.push(Object.assign({
           order_sn: ped.order_sn,
           create_time: ped.create_time || null,
           order_status: ped.order_status || null,
-          total: Number(ped.total_amount || 0),
+          total,
           buyer: ped.buyer_username || '',
-          itens: (ped.item_list || []).map(it => ({
-            sku: String(it.model_sku || it.item_sku || '').trim(),
-            qtd: Number(it.model_quantity_purchased != null ? it.model_quantity_purchased : (it.quantity_purchased || 1)),
-            valor: Number(it.model_discounted_price != null ? it.model_discounted_price : (it.model_original_price || 0))
-          }))
-        });
+          itens
+        }, incompleto.length ? { incompleto } : {}));
       }
+      if (rd.ok) for (const sn of lote) if (!vieram.has(String(sn))) faltando.push(sn);   /* (A265) listado e não detalhado */
       if (i + 50 < sns.length) await new Promise(s => setTimeout(s, 300));
     }
-    const parcial = Boolean(erroLista || lotesFalhos || truncado);
-    res.json({ ok: true, loja: req.loja.key, horas, listados: sns.length, pedidos,
+    const incompletos = pedidos.filter(p => p.incompleto).length;
+    const parcial = Boolean(erroLista || lotesFalhos || truncado || faltando.length || incompletos);
+    res.json({ ok: true, loja: req.loja.key, horas, listados: sns.length, devolvidos: pedidos.length, pedidos,
                parcial, ...(erroLista ? { erro_lista: erroLista } : {}),
-               ...(lotesFalhos ? { lotes_falhos: lotesFalhos } : {}), ...(truncado ? { truncado: true } : {}) });
+               ...(lotesFalhos ? { lotes_falhos: lotesFalhos } : {}), ...(truncado ? { truncado: true } : {}),
+               ...(faltando.length ? { faltando } : {}), ...(incompletos ? { incompletos } : {}) });
   } catch (e) {
     res.status(500).json({ ok: false, erro: String(e.message || e).slice(0, 200) });
   }
