@@ -346,6 +346,17 @@ listar();
 });
 
 
+// 18/12/2026 — A CHAVE QUE ESTE SERVIÇO GUARDA DO MOVER-PEDIDOS AINDA BATE? (modules/conferir-chaves.js) O dono, depois de
+// trocar as chaves entre os serviços: "Trm como ver se os totens q tem q ser iguais entre os serviços, estao corretos?
+// Sem.mostrar senha sem exportar nem nada. Só fazer um teste e dizer se tao ok ou nao" … "E o dos outros 2 serviços?".
+// Pergunta ao porteiro da cota do Bling (uma leitura; não pede vez, não chama o Bling) se a BLING_RITMO_KEY daqui é
+// aceita lá e responde pelo NOME da variável — nunca o valor. Protegido: exige ?k=ADMIN_KEY.
+app.get('/interno/conferir-chaves', async (req, res) => {
+  if (!adminOk(req)) return res.status(404).send('Not found');
+  try { res.json(await require('./modules/conferir-chaves').criar({ servico: 'girassol-shopee-sync-organizar-envio' }).conferir()); }
+  catch (e) { res.status(500).json({ ok: false, erro: 'não consegui conferir' }); }
+});
+
 // DEBUG TEMPORARIO: mostra quais env vars o sistema esta lendo (sem expor valores).
 app.get('/debug-env', (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found'); // protegido: exige ?k=ADMIN_KEY
