@@ -1736,10 +1736,14 @@ console.log(`[cron] Agendado CRITICO: ${CRON_CRITICO} | NORMAL: ${CRON_NORMAL} (
 // pra quando o Diego abrir o Bling as notas já estarem baixadas. Configurável
 // por env FBS_NF_CRON. Roda pra cada loja configurada que tenha Shopee Full.
 const FBS_CRON = process.env.FBS_NF_CRON || '0 6,12,18,23 * * *';
-// Quais lojas buscar no cron (por padrão só amb, a única no Full hoje).
-const FBS_LOJAS = String(process.env.FBS_NF_LOJAS || 'amb').split(',').map(s => s.trim()).filter(Boolean);
+// Quais lojas buscar no cron. 18/12/2026 (Codex A336): sem FBS_NF_LOJAS, a AMB (o padrão histórico) + toda loja DECLARADA
+// com Full (<PREFIXO>_FBS=1) — antes a declaração existia e o agendador não a lia. Com a lista, ela manda, e quem ficou fora é
+// dito no log (modules/fbs-lojas.js). Lido na hora de cada rodada: env nova vale no próximo reinício, como as outras.
+const { lojasDoCron } = require('./modules/fbs-lojas');
+const _fbsInicio = lojasDoCron();
 try {
   if (process.env.PULAR_CRON !== '1') cron.schedule(FBS_CRON, async () => {
+    const { lojas: FBS_LOJAS } = lojasDoCron();
     for (const key of FBS_LOJAS) {
       try {
         const loja = getConfigLoja(key);
@@ -1755,7 +1759,8 @@ try {
       await new Promise(r => setTimeout(r, 3000)); // respiro entre lojas
     }
   }, { timezone: 'America/Sao_Paulo' });
-  console.log(`[fbs-cron] Agendado: ${FBS_CRON} | lojas: ${FBS_LOJAS.join(', ')} (America/Sao_Paulo)`);
+  console.log(`[fbs-cron] Agendado: ${FBS_CRON} | lojas: ${_fbsInicio.lojas.join(', ') || '(nenhuma)'} (${_fbsInicio.origem === 'explicita' ? 'FBS_NF_LOJAS' : 'padrão + declaradas com Full'}) (America/Sao_Paulo)`);
+  for (const f of _fbsInicio.fora) console.warn(`[fbs-cron] FORA da coleta do Full: ${f.loja} — ${f.motivo}`);
 } catch (e) {
   console.error('[fbs-cron] nao consegui agendar:', e.message);
 }
