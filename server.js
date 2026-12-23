@@ -828,97 +828,9 @@ app.get('/:loja/oauth/callback-shopee', resolverLoja, async (req, res) => {
 // background - pre-aquecida no boot e renovada a cada 25min. O bipe do
 // estoquista sempre encontra indice quente (~2s).
 // =============================================================================
-async function construirIndiceTracking(loja, diasIdx = 60) {
-  const _t0 = Date.now();
-  const agora = Math.floor(Date.now() / 1000);
-  const FATIA_T = 14 * 86400;
-  const detalhesPorSn = {};
-  let fimT = agora;
-  // 1) lista pedidos CANCELLED em fatias de 14d
-  while (fimT > agora - diasIdx * 86400) {
-    const iniT = Math.max(agora - diasIdx * 86400, fimT - FATIA_T);
-    let cursor = '';
-    for (let pg = 0; pg < 6; pg++) {
-      await new Promise(s => setTimeout(s, 250));
-      const rl = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_list', 'GET', null,
-        `time_range_field=create_time&time_from=${iniT}&time_to=${fimT}&page_size=100&order_status=CANCELLED${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      if (!rl.ok) break;
-      for (const o of (rl.data?.response?.order_list || [])) detalhesPorSn[o.order_sn] = null;
-      if (!rl.data?.response?.more) break;
-      cursor = rl.data?.response?.next_cursor || '';
-      if (!cursor) break;
-    }
-    fimT = iniT - 1;
-  }
-  // 2) detail em lotes de 50 - so pra montar itens (item_list/status).
-  // NOTA (v2.2.5): confirmado via JSON cru que pedidos CANCELADOS por
-  // insucesso NAO trazem tracking no package_list (so package_number,
-  // logistics_status...). O tracking vem SO do get_tracking_number.
-  // v2.2.7 - se o detail nao retornar um pedido, guardamos um placeholder
-  // {order_sn} mesmo assim, pra ele NAO sumir do passo 3 (o tracking vem
-  // do get_tracking_number por order_sn, independe do detail).
-  const sns = Object.keys(detalhesPorSn);
-  for (const osn of sns) detalhesPorSn[osn] = { order_sn: osn, _tracking: null }; // garante objeto p/ todos
-  for (let i = 0; i < sns.length; i += 50) {
-    await new Promise(s => setTimeout(s, 300));
-    const lote = sns.slice(i, i + 50);
-    const rd = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_detail', 'GET', null,
-      `order_sn_list=${encodeURIComponent(lote.join(','))}&response_optional_fields=item_list,order_status,package_list`);
-    for (const ped of (rd.ok ? (rd.data?.response?.order_list || []) : [])) {
-      ped._tracking = null; // preenchido no passo 3 (fonte real)
-      detalhesPorSn[ped.order_sn] = ped; // enriquece com item_list/status
-    }
-  }
-  // 3) get_tracking_number e a FONTE PRIMARIA do BR pros cancelados.
-  // v2.3.0 - DIAGNOSTICO CONFIRMADO: cancelados tem 2 tipos de logistica:
-  //   LOGISTICS_DELIVERY_FAILED = pacote postado que falhou entrega -> TEM BR
-  //     (sao os "insucessos" reais que voltam pra bancada)
-  //   LOGISTICS_INVALID = cancelado antes de postar -> NUNCA teve pacote/BR
-  // Entao so consultamos get_tracking_number pros que tiveram remessa real -
-  // pular os INVALID economiza a maioria das chamadas (construcao bem mais
-  // rapida) sem perder nenhum pacote de verdade.
-  const teveRemessa = (ped) => {
-    const st = (ped.package_list || [])[0]?.logistics_status || '';
-    // aceita qualquer status que NAO seja INVALID (failed, delivered-then-
-    // returned, in transit reverso, etc) - so exclui o que nunca postou
-    return st && st !== 'LOGISTICS_INVALID';
-  };
-  const todosParaTrk = Object.values(detalhesPorSn).filter(p => p && teveRemessa(p));
-  const buscaTrk = async (ped, tentativa = 1) => {
-    try {
-      const rt = await shopee.shopeeApiCall(loja, '/api/v2/logistics/get_tracking_number', 'GET', null,
-        `order_sn=${encodeURIComponent(ped.order_sn)}`);
-      const tn = rt.ok ? rt.data?.response?.tracking_number : null;
-      if (tn) { ped._tracking = tn; return; }
-      // rate limit / erro transitorio -> 1 retry apos pausa
-      const msg = JSON.stringify(rt.data || {});
-      if (tentativa === 1 && /rate|limit|too many|busy/i.test(msg)) {
-        await new Promise(s => setTimeout(s, 1200));
-        return buscaTrk(ped, 2);
-      }
-    } catch (e) {
-      if (tentativa === 1) { await new Promise(s => setTimeout(s, 1200)); return buscaTrk(ped, 2); }
-    }
-  };
-  for (let i = 0; i < todosParaTrk.length; i += 5) {
-    const lote = todosParaTrk.slice(i, i + 5);
-    await Promise.all(lote.map(p => buscaTrk(p)));
-    await new Promise(s => setTimeout(s, 220)); // respira entre lotes (rate limit)
-  }
-  // 4) mapa tracking -> pedido
-  const mapa = {};
-  for (const ped of Object.values(detalhesPorSn)) {
-    if (ped && ped._tracking) {
-      mapa[String(ped._tracking).toUpperCase().replace(/[^A-Z0-9]/g, '')] = ped;
-    }
-  }
-  const comRemessa = Object.values(detalhesPorSn).filter(p => p && teveRemessa(p)).length;
-  const idx = { ts: Date.now(), mapa, total: sns.length, comTracking: Object.keys(mapa).length, dias: diasIdx, duracaoSeg: Math.round((Date.now() - _t0) / 1000), _hidratados: Object.values(detalhesPorSn).filter(p => p && p.item_list).length, comRemessa };
-  if (!global._idxTrackingCancelados) global._idxTrackingCancelados = {};
-  global._idxTrackingCancelados[loja.key] = idx;
-  console.log(`[indice-tracking][${loja.key}] ${idx.comTracking}/${comRemessa} com rastreio (de ${sns.length} cancelados, ${sns.length - comRemessa} nunca postaram) em ${idx.duracaoSeg}s`);
-  return idx;
-}
+// 23/12/2026 (Codex A267): a construcao foi pro modulo (testavel), com as marcas do que nao deu pra ler.
+const _consDev = require('./modules/shopee-consulta-devolucao');
+const construirIndiceTracking = _consDev.construirIndiceTracking;
 
 // Pre-aquecimento do indice: boot (45s) + a cada 25min. Lojas via env
 // TRACKING_PREWARM_LOJAS (padrao: good). Silencioso e a prova de falha.
@@ -1337,8 +1249,12 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
           get_tracking_number_CRU: rt.ok ? rt.data : { erro: rt.data },
         });
       }
-      const ped = ro.ok ? (ro.data?.response?.order_list || [])[0] : null;
-      if (!ped) return res.json({ ok: true, encontrado: false, motivo: 'pedido nao existe nesta loja' });
+      // 23/12/2026 (Codex A267): a consulta RECUSADA (token, 403, erro no corpo, resposta sem a lista) respondia
+      // "pedido nao existe nesta loja". So e "nao existe" o que a Shopee respondeu que nao existe.
+      const lido = _consDev.lerPedido(ro, osn);
+      if (lido.tipo === 'indisponivel') return res.status(502).json({ ok: false, indisponivel: true, etapa: lido.etapa, shopee_erro: lido.shopee_erro, erro: lido.erro });
+      if (lido.tipo === 'ausente') return res.json({ ok: true, encontrado: false, motivo: lido.motivo });
+      const ped = lido.ped;
       const dev = montarDevolucaoDePedido(ped);
       if (!dev) {
         return res.json({ ok: true, encontrado: false, motivo: `pedido existe mas status=${ped.order_status} sem itens cancelados/devolvidos - nao parece retorno` });
@@ -1359,14 +1275,22 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
       }
       const diasIdx = Math.min(90, parseInt(req.query.dias, 10) || 60);
       let idx = (global._idxTrackingCancelados || {})[loja.key];
-      const idxVelho = !idx || (Date.now() - idx.ts) > 30 * 60 * 1000;
+      // (A267) o indice que ficou INCOMPLETO vale 5 min, nao 30: e refeito logo, em vez de ficar meia hora com buraco
+      const idxVelho = !idx || (Date.now() - idx.ts) > ((idx.incompleto || []).length ? 5 : 30) * 60 * 1000;
       if (idxVelho || req.query.refresh === '1') {
         idx = await construirIndiceTracking(loja, diasIdx);
       }
 
       const ped = idx.mapa[alvoTrk];
       if (!ped) {
-        return res.json({ ok: true, encontrado: false, indice: { cancelados: idx.total, com_tracking: idx.comTracking, dias: idx.dias }, motivo: 'tracking nao esta entre os pedidos cancelados recentes' });
+        const resumoIdx = { cancelados: idx.total, com_tracking: idx.comTracking, dias: idx.dias, sem_rastreio_por_erro: idx.sem_rastreio_por_erro || {} };
+        // 23/12/2026 (Codex A267): "nao esta no indice" so e "nao existe" com o indice INTEIRO. Com trecho que a Shopee
+        // nao deixou ler, o rastreio pode estar justamente no buraco: indisponivel, com a etapa.
+        if ((idx.incompleto || []).length) {
+          return res.status(502).json({ ok: false, indisponivel: true, etapa: 'indice-tracking', indice: resumoIdx,
+            erro: 'o indice dos pedidos cancelados esta incompleto — nao li ' + idx.incompleto.join(' | ') });
+        }
+        return res.json({ ok: true, encontrado: false, indice: resumoIdx, motivo: 'tracking nao esta entre os pedidos cancelados recentes' });
       }
       const dev = montarDevolucaoDePedido(ped);
       return res.json({ ok: true, encontrado: !!dev, tipo: 'pedido_cancelado_via_tracking', devolucao: dev });
@@ -1811,6 +1735,8 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
         const parte = extrairLista(rl.data);
         if (Array.isArray(parte)) lista = lista.concat(parte);
         if (rl.data && rl.data.error && !listErro) listErro = rl.data.error + ' / ' + (rl.data.message || '');
+        // (A267) so a 1a pagina de cada fatia e lida: fatia cortada = a lista NAO foi lida inteira (a devolucao pode estar no resto)
+        if (!listErro && _consDev.listaCortada(rl.data, parte)) listErro = 'a lista veio cortada (mais de 100 devolucoes num trecho de 15 dias; so a 1a pagina e lida)';
       } catch (e) { if (!listErro) listErro = String(e.message || e).slice(0, 160); }
       fim = ini - 1;
       fatias++;
@@ -1839,6 +1765,14 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
       } catch (e) { detErro = String(e.message || e).slice(0, 160); }
       passos.push({ passo: 'get_return_detail', ok: !detErro, erro: detErro, cru: diag ? detCru : undefined });
     }
+
+    // 23/12/2026 (Codex A267): lista ou detalhe RECUSADOS respondiam "ainda nao consta chegada" (ok: true). Sem a
+    // resposta da Shopee nao da pra afirmar nem que chegou nem que nao chegou: indisponivel, com a etapa.
+    const falhaCh = _consDev.falhaDaChegada({ listErro, achado, returnSn, detErro, detalhe });
+    if (falhaCh) return res.status(502).json({ ok: false, indisponivel: true, etapa: falhaCh.etapa, erro: falhaCh.erro, loja: req.loja.key, order_sn: orderSn, return_sn: returnSn, passos });
+    // a lista foi lida inteira e o pedido nao tem devolucao na janela: ausencia CONFERIDA (nao e "em transito")
+    if (!achado && !returnSn) return res.json({ ok: true, encontrado: false, loja: req.loja.key, order_sn: orderSn, return_sn: null, chegou_no_estoque: false, chegou_em: null,
+      dica: 'nenhuma devolucao deste pedido nos ultimos ' + dias + ' dias', passos });
 
     // 4) ENTREGUE NO ESTOQUE = reverse_logistics_status/logistics_status
     //    == LOGISTICS_DELIVERY_DONE (sinal confiavel do get_return_detail).
