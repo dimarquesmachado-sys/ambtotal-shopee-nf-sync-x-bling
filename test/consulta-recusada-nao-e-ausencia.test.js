@@ -122,6 +122,13 @@ const chamarPedido = (osn) => shopee.shopeeApiCall(loja, DET, 'GET', null, 'orde
   ok(F({ listErro: null, achado: { return_sn: 'R1' }, returnSn: 'R1', detErro: null, detalhe: null }).etapa === 'get_return_detail', '  o detalhe que veio sem o response = indisponivel');
   ok(F({ listErro: null, achado: { return_sn: 'R1' }, returnSn: 'R1', detErro: 'error_server / x', detalhe: { status: 'ACCEPTED' } }).etapa === 'get_return_detail', '  detalhe com erro no corpo, mesmo com response: indisponivel');
 
+  /* a fatia cortada (Codex #49): quem manda e o `more` da Shopee */
+  const cem = Array.from({ length: 100 }, (_, i) => ({ return_sn: 'R' + i }));
+  ok(cons.listaCortada({ response: { more: true, return: cem.slice(0, 3) } }, cem.slice(0, 3)) === true, '⚠️ A267 chegada: `more: true` = fatia cortada (so a 1a pagina e lida)');
+  ok(cons.listaCortada({ response: { more: false, return: cem } }, cem) === false, '⚠️ Codex #49: 100 exatas com `more: false` = fatia INTEIRA (nao vira 502)');
+  ok(cons.listaCortada({ response: { return: cem } }, cem) === true && cons.listaCortada({ response: { return: cem.slice(0, 99) } }, cem.slice(0, 99)) === false, '  sem o `more` na resposta: a pagina cheia conta como "pode ter mais"; 99 nao');
+  ok(cons.listaCortada(null, []) === false && cons.listaCortada({ error: 'x' }, null) === false, '  resposta sem nada: nao e "cortada" (o erro dela e tratado a parte)');
+
   /* ═══ as rotas usam o modulo ═══ */
   const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   ok(/const lido = _consDev\.lerPedido\(ro, osn\);\s+if \(lido\.tipo === 'indisponivel'\) return res\.status\(502\)\.json\(\{ ok: false, indisponivel: true, etapa: lido\.etapa/.test(src), '⚠️ a rota ?pedido= responde 502 indisponivel pelo modulo');
@@ -129,7 +136,7 @@ const chamarPedido = (osn) => shopee.shopeeApiCall(loja, DET, 'GET', null, 'orde
   ok(/if \(\(idx\.incompleto \|\| \[\]\)\.length\) \{\s+return res\.status\(502\)\.json\(\{ ok: false, indisponivel: true, etapa: 'indice-tracking'/.test(src), '⚠️ a rota ?tracking= responde 502 indisponivel com o indice incompleto');
   ok(/const construirIndiceTracking = _consDev\.construirIndiceTracking;/.test(src) && !/async function construirIndiceTracking/.test(src), '  o indice da rota e o do modulo (nao ha copia no server.js)');
   ok(/const falhaCh = _consDev\.falhaDaChegada\(\{ listErro, achado, returnSn, detErro, detalhe \}\);\s+if \(falhaCh\) return res\.status\(502\)\.json\(\{ ok: false, indisponivel: true, etapa: falhaCh\.etapa/.test(src), '⚠️ a rota da chegada responde 502 indisponivel pelo modulo');
-  ok(/listErro = 'a lista veio cortada/.test(src), '  e a fatia cortada (so a 1a pagina e lida) conta como lista nao lida');
+  ok(/if \(!listErro && _consDev\.listaCortada\(rl\.data, parte\)\) listErro = 'a lista veio cortada/.test(src), '  e a fatia cortada (pelo modulo) conta como lista nao lida');
 
   console.log(falhas === 0 ? '=== TODOS OS CASOS PASSARAM' : '=== ' + falhas + ' FALHA(S)');
   process.exit(falhas ? 1 : 0);

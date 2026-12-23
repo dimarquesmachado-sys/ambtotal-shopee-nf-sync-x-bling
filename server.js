@@ -1736,7 +1736,7 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
         if (Array.isArray(parte)) lista = lista.concat(parte);
         if (rl.data && rl.data.error && !listErro) listErro = rl.data.error + ' / ' + (rl.data.message || '');
         // (A267) so a 1a pagina de cada fatia e lida: fatia cortada = a lista NAO foi lida inteira (a devolucao pode estar no resto)
-        if (!listErro && ((rl.data && rl.data.response && rl.data.response.more) || (Array.isArray(parte) && parte.length >= 100))) listErro = 'a lista veio cortada (mais de 100 devolucoes num trecho de 15 dias; so a 1a pagina e lida)';
+        if (!listErro && _consDev.listaCortada(rl.data, parte)) listErro = 'a lista veio cortada (mais de 100 devolucoes num trecho de 15 dias; so a 1a pagina e lida)';
       } catch (e) { if (!listErro) listErro = String(e.message || e).slice(0, 160); }
       fim = ini - 1;
       fatias++;

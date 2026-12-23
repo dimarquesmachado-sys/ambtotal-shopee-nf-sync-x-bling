@@ -42,6 +42,16 @@ function lerPedido(ro, osn) {
   return { tipo: 'pedido', ped };
 }
 
+/* A fatia da lista de devolucoes veio CORTADA? (so a 1a pagina de cada fatia e lida.) Quem manda e o `more` da Shopee:
+   true = tem mais; false = acabou, mesmo com a pagina cheia (Codex #49: 100 exatas com `more: false` e fatia INTEIRA).
+   So sem o `more` na resposta a pagina cheia (100) conta como "pode ter mais". */
+function listaCortada(data, parte) {
+  const more = data && data.response && data.response.more;
+  if (more === true) return true;
+  if (more === false) return false;
+  return Array.isArray(parte) && parte.length >= 100;
+}
+
 /* A CHEGADA (a rota /:loja/devolucao): com o que as etapas devolveram, diz se da pra afirmar alguma coisa.
    null = pode responder; senao { etapa, erro } = indisponivel. */
 function falhaDaChegada({ listErro, achado, returnSn, detErro, detalhe }) {
@@ -163,4 +173,4 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
   return idx;
 }
 
-module.exports = { construirIndiceTracking, lerPedido, falhaDaChegada, falhaDeAcesso, erroDaShopee };
+module.exports = { construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee };
