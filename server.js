@@ -39,6 +39,8 @@ function adminOk(req) {
      e a comparação exata dava 404 pra chave válida — restaurar o '+' cobre. */
   return k === ADMIN_KEY || k.replace(/ /g, '+') === ADMIN_KEY;
 }
+/* 26/12/2026: a volta da autorização da Shopee só troca o login da loja depois que o admin confirma (modules/autorizacao-confirmada.js) */
+app.all('/:loja/oauth/callback-shopee', require('./modules/autorizacao-confirmada').naFrente({ chave: () => ADMIN_KEY }));
 app.use(express.json({ limit: '5mb' }));
 const PORT = process.env.PORT || 3000;
 
