@@ -25,7 +25,7 @@ function loadTokens(loja) {
 function saveTokens(loja, tokens) {
   const file = loja.bling.tokenFile;
   ensureDir(file);
-  fs.writeFileSync(file, JSON.stringify(tokens, null, 2));
+  require('./gravar-inteiro').gravarInteiro(file, JSON.stringify(tokens, null, 2));   /* 26/12: uma queda no meio não estraga o login */
 }
 
 async function refreshBlingToken(loja) {
