@@ -7,7 +7,6 @@
    Fica no servidor, na frente das rotas. O link de autorização segue o mesmo. */
 const crypto = require('crypto');
 
-const RE_VOLTA = /\/callback(-[a-z0-9]+)?$/i;
 const COOKIE = 'conf_autorizacao', DIAS = 90, PASSE_MS = 2 * 60 * 1000, MAX_CORPO = 16 * 1024;
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 /* o aparelho de quem pede: o que o Cloudflare na frente do Render põe (quem pede não forja) */
@@ -57,8 +56,8 @@ function criar(o) {
   /* → true quando já respondeu; false = pode seguir pra rota */
   return async function guardar(req, res, urlObj) {
     const caminho = urlObj.pathname;
-    if (!RE_VOLTA.test(caminho)) return false;
-    const temCodigo = (sp) => sp.has('code') || sp.has('auth_code');
+    /* qualquer jeito de escrever o código (code, auth_code, code[], code[0]…): o express lê todos */
+    const temCodigo = (sp) => [...sp.keys()].some((k) => /code/i.test(k));
     if (req.method === 'POST') {
       const f = await lerFormulario(req); if (!f) { if (!res.writableEnded && !res.destroyed) { res.writeHead(400); res.end('pedido inválido'); } return true; }
       const consulta = String(f.get('q') || ''), sp = new URLSearchParams(consulta); sp.delete('confirmado');
@@ -86,7 +85,8 @@ function criar(o) {
   };
 }
 
-module.exports = { criar, RE_VOLTA };
+module.exports = { criar };
 
-/* no express: app.use(naFrente({ chave })) — ANTES do express.json/urlencoded (a peça lê o próprio formulário) */
-module.exports.naFrente = (o) => { const g = criar(o); return (req, res, next) => g(req, res, new URL(req.url, 'http://x')).then((r) => { if (!r) next(); }).catch(next); };
+/* no express: app.all(<a rota da volta>, naFrente({ chave })) — quem diz que o endereço é o da volta é o próprio express (a barra no fim, maiúscula…), então não
+   sobra jeito de chegar na rota sem passar aqui. ANTES do express.json/urlencoded (a peça lê o próprio formulário) */
+module.exports.naFrente = (o) => { const g = criar(o); return (req, res, next) => g(req, res, { pathname: req.path, search: (/\?.*$/.exec(req.url) || [''])[0], searchParams: new URLSearchParams((/\?.*$/.exec(req.url) || [''])[0]) }).then((r) => { if (!r) next(); }).catch(next); };

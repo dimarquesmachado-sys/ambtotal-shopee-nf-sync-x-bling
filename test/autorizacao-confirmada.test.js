@@ -21,6 +21,9 @@ const form = (q, k) => new URLSearchParams(k == null ? { q } : { q, k }).toStrin
     let de = 0; for (let i = 0; i < 60 && !de; i++) { await new Promise((r) => setTimeout(r, 250)); de = (await pedir('GET', '/')).code; } assert.ok(de, 'o server não subiu');
     let r = await pedir('GET', VOLTA + '?code=DE-FORA&shop_id=9');
     assert.ok(r.code === 200 && PERGUNTA.test(r.body) && /name="k"/.test(r.body)); assert.deepStrictEqual(trocas(), [], 'sem confirmar, o código não vai pro provedor');
+    /* os outros jeitos de escrever o mesmo endereço que o express aceita */
+    for (const j of [VOLTA + '/?code=X&shop_id=9', VOLTA.toUpperCase().replace('/GOOD', '/good') + '?code=X&shop_id=9', VOLTA + '?code%5B%5D=X&shop_id=9', VOLTA + '?code[0]=X&shop_id=9', VOLTA + '/?code[a]=X&shop_id=9', 'http://x' + VOLTA + '?code=X&shop_id=9', VOLTA + '?&&code=X&shop_id=9']) { r = await pedir('GET', j); assert.ok(PERGUNTA.test(r.body) || r.code === 404, j + ' ' + r.code); }
+    assert.deepStrictEqual(trocas(), [], 'nenhum outro jeito de escrever passa sem confirmar');
     for (const k of [undefined, '', 'errada']) { r = await pedir('POST', VOLTA, form('code=DE-FORA&shop_id=9', k)); assert.ok(r.code === 403 && !r.cab['set-cookie'] && !r.cab.location, String(k)); }
     assert.ok(PERGUNTA.test((await pedir('GET', VOLTA + '?code=DE-FORA&shop_id=9&confirmado=inventado')).body)); assert.deepStrictEqual(trocas(), []);
     r = await pedir('POST', VOLTA, form('code=MEU&shop_id=9', CHAVE)); assert.strictEqual(r.code, 303); const volta = r.cab.location, ck = r.cab['set-cookie'][0].split(';')[0];

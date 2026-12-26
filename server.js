@@ -40,7 +40,7 @@ function adminOk(req) {
   return k === ADMIN_KEY || k.replace(/ /g, '+') === ADMIN_KEY;
 }
 /* 26/12/2026: a volta da autorização da Shopee só troca o login da loja depois que o admin confirma (modules/autorizacao-confirmada.js) */
-app.use(require('./modules/autorizacao-confirmada').naFrente({ chave: () => ADMIN_KEY }));
+app.all('/:loja/oauth/callback-shopee', require('./modules/autorizacao-confirmada').naFrente({ chave: () => ADMIN_KEY }));
 app.use(express.json({ limit: '5mb' }));
 const PORT = process.env.PORT || 3000;
 
