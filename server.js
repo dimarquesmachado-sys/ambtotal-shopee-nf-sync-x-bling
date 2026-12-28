@@ -869,8 +869,13 @@ function _preAquecerIndices() {
     } catch (e) { /* loja invalida: ignora */ }
   }
 }
-setTimeout(_preAquecerIndices, 15 * 1000);
-setInterval(_preAquecerIndices, 25 * 60 * 1000);
+/* 28/12/2026 (Codex A285): o servidor que um teste sobe (PULAR_CRON=1) nao agenda NADA que fale com a Shopee ou o Bling — o aquecimento do
+   indice ficava de fora da regra, e um teste mais longo disparava a construcao inteira. */
+const SEM_AGENDAS = process.env.PULAR_CRON === '1';
+if (!SEM_AGENDAS) {
+  setTimeout(_preAquecerIndices, 15 * 1000);
+  setInterval(_preAquecerIndices, 25 * 60 * 1000);
+}
 
 // =============================================================================
 // INTERNO (v1.6): lista as DEVOLUCOES/RETURNS da loja pro sistema
@@ -1670,15 +1675,17 @@ async function dispararCiclo(origem) {
 const CRON_CRITICO = '*/5 11-12 * * *';
 /* Codex #12: o boot real do verifica.js sobe este server num processo-filho com a
    env completa — sem o guard, os crons AGENDAVAM ali e um ciclo de produção podia
-   disparar de dentro da bateria de teste. PULAR_CRON=1 desliga só o agendamento. */
-if (process.env.PULAR_CRON !== '1') cron.schedule(CRON_CRITICO, () => dispararCiclo('critico-5min'), { timezone: 'America/Sao_Paulo' });
+   disparar de dentro da bateria de teste. PULAR_CRON=1 desliga só o agendamento (SEM_AGENDAS). */
+if (!SEM_AGENDAS) cron.schedule(CRON_CRITICO, () => dispararCiclo('critico-5min'), { timezone: 'America/Sao_Paulo' });
 
 // Resto do dia: 24h, a cada 10 min.
 // (Nos minutos multiplos de 10 dentro da janela critica, a trava evita execucao dupla.)
 const CRON_NORMAL = '*/10 * * * *';
-if (process.env.PULAR_CRON !== '1') cron.schedule(CRON_NORMAL, () => dispararCiclo('normal-10min'), { timezone: 'America/Sao_Paulo' });
+if (!SEM_AGENDAS) cron.schedule(CRON_NORMAL, () => dispararCiclo('normal-10min'), { timezone: 'America/Sao_Paulo' });
 
-console.log(`[cron] Agendado CRITICO: ${CRON_CRITICO} | NORMAL: ${CRON_NORMAL} (America/Sao_Paulo)`);
+console.log(SEM_AGENDAS
+  ? '[agendas] DESLIGADAS (PULAR_CRON=1): o ciclo de envio, as notas do Full e o indice de rastreio nao rodam neste processo'
+  : `[agendas] ativas: ciclo de envio (${CRON_CRITICO} e ${CRON_NORMAL}), notas do Full (${process.env.FBS_NF_CRON || '0 6,12,18,23 * * *'}) e indice de rastreio (${_prewarmLojas.join(', ')}: ao subir e a cada 25 min) — America/Sao_Paulo`);
 
 // ── CRON FBS: busca as NF do Shopee Full de tempos em tempos e deixa o ZIP
 // pronto (igual o cron do Magalu: 6h/12h/18h/23h). NÃO importa no Bling —
@@ -1692,7 +1699,7 @@ const FBS_CRON = process.env.FBS_NF_CRON || '0 6,12,18,23 * * *';
 const { lojasDoCron } = require('./modules/fbs-lojas');
 const _fbsInicio = lojasDoCron();
 try {
-  if (process.env.PULAR_CRON !== '1') cron.schedule(FBS_CRON, async () => {
+  if (!SEM_AGENDAS) cron.schedule(FBS_CRON, async () => {
     const { lojas: FBS_LOJAS } = lojasDoCron();
     for (const key of FBS_LOJAS) {
       try {
@@ -1709,7 +1716,7 @@ try {
       await new Promise(r => setTimeout(r, 3000)); // respiro entre lojas
     }
   }, { timezone: 'America/Sao_Paulo' });
-  console.log(`[fbs-cron] Agendado: ${FBS_CRON} | lojas: ${_fbsInicio.lojas.join(', ') || '(nenhuma)'} (${_fbsInicio.origem === 'explicita' ? 'FBS_NF_LOJAS' : 'padrão + declaradas com Full'}) (America/Sao_Paulo)`);
+  if (!SEM_AGENDAS) console.log(`[fbs-cron] Agendado: ${FBS_CRON} | lojas: ${_fbsInicio.lojas.join(', ') || '(nenhuma)'} (${_fbsInicio.origem === 'explicita' ? 'FBS_NF_LOJAS' : 'padrão + declaradas com Full'}) (America/Sao_Paulo)`);
   for (const f of _fbsInicio.fora) console.warn(`[fbs-cron] FORA da coleta do Full: ${f.loja} — ${f.motivo}`);
 } catch (e) {
   console.error('[fbs-cron] nao consegui agendar:', e.message);

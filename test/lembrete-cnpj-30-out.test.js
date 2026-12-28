@@ -1,272 +1,102 @@
 'use strict';
-// ⚠️ O LEMBRETE DE 30/10 MORA NO CÓDIGO, NÃO NA MEMÓRIA DE NINGUÉM.
-//
-// [stated 16/09] "eu nao vou lembrar. vc consegue lembrar?" — não de forma
-// confiável: eu leio minhas anotações quando ele fala comigo, mas **nada me
-// cutuca numa data**.
-//
-// 📌 O que funciona é o que ele mesmo descobriu: princípio depende de alguém
-// lembrar; **código avisa sozinho**. A data fica aqui, e o aviso aparece
-// justamente quando ele abre o painel para trabalhar.
-//
-// ⚠️ Se passar de 30/10 sem ligar a env, a importação de XML do Shopee Full
-// PARA — e o sintoma é nota sumindo sem erro visível.
+/* ⚠️ O LEMBRETE DE 30/10 MORA NO CÓDIGO, NÃO NA MEMÓRIA DE NINGUÉM.
 
-const fs = require('fs');
-const path = require('path');
+   [stated 16/09] "eu nao vou lembrar. vc consegue lembrar?" — não de forma confiável: nada me cutuca numa data. Então o código avisa sozinho, no log
+   do cron e na tela que o dono abre pra trabalhar: a partir de 30/10/2026 a Shopee exige o CNPJ no pedido das notas do Full, e ANTES da data recusava
+   o campo (ligar a env cedo parava a importação — aconteceu em 16/09).
 
-let falhas = 0;
-const ok = (c, o) => { if (!c) falhas++; console.log((c ? 'ok  ' : 'FALHA ') + o); };
+   28/12/2026 (auditoria do Codex, ficha A283 "Os testes do aviso de CNPJ exercitam cópias da decisão"): este teste tinha uma cópia da regra escrita aqui
+   dentro e procurava frases no fonte. Agora é a função de produção com o relógio na mão, a rotina inteira com a Shopee falsa, as três rotas no
+   servidor de verdade e o script do painel. Roda com: node test/lembrete-cnpj-30-out.test.js */
+const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path'), net = require('net'), http = require('http'), vm = require('vm'), { spawn } = require('child_process');
+const AdmZip = require('adm-zip');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cnpj-')), NF = path.join(dir, 'fbs-nf'); fs.mkdirSync(NF);
+process.on('exit', () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* segue */ } });
+Object.assign(process.env, { DATA_DIR: dir, FBS_NF_DIR: NF, FBS_DOC_TYPES: '4' });
+for (const k of ['FBS_ENVIAR_CNPJ', 'FBS_CNPJ_AMB', 'FBS_CNPJ_GOOD', 'AMB_SYNC_FBS', 'GOOD_SYNC_FBS']) delete process.env[k];
+let zip = null;
+require.cache[require.resolve('node-fetch')] = { id: 'nf', filename: 'nf', loaded: true, exports: async () => ({ ok: true, status: 200, arrayBuffer: async () => zip }) };
+const esperaReal = global.setTimeout; global.setTimeout = (fn, ms, ...a) => esperaReal(fn, ms >= 100 ? 0 : ms, ...a);
+const shopee = require('../modules/shopee-api'), fbs = require('../modules/fbs-nf'), { getConfigLoja } = require('../modules/lojas');
+const CNPJ = '12345678000199', chave = '352610' + CNPJ + '55' + '001' + '000000123' + '1' + '12345678' + '1';
+const com = (env, iso, fn) => {   /* a env e o relógio, só durante o `fn` */
+  const antes = {}, agora = Date.now; for (const k of Object.keys(env)) { antes[k] = process.env[k]; process.env[k] = env[k]; }
+  if (iso) Date.now = () => Date.parse(iso);
+  const volta = () => { Date.now = agora; for (const k of Object.keys(env)) { if (antes[k] === undefined) delete process.env[k]; else process.env[k] = antes[k]; } };
+  let r; try { r = fn(); } catch (e) { volta(); throw e; } return r && r.then ? r.finally(volta) : (volta(), r);
+};
+const LIGADA = { FBS_ENVIAR_CNPJ: '1' }, DITO = { FBS_CNPJ_AMB: CNPJ };
+const aviso = (iso, env, loja) => com(env || {}, iso, () => fbs.avisoPrazoCnpj(getConfigLoja(loja || 'amb'))) || '';
+const avisos = []; const cw = console.warn, cl = console.log; console.warn = (...a) => { avisos.push(a.join(' ')); }; console.log = () => {}; console.error = () => {};
 
-const src = fs.readFileSync(
-  path.join(__dirname, '..', 'modules', 'fbs-nf.js'), 'utf8');
+(async () => {
+  assert.strictEqual(fbs.cnpjDaChave(chave), CNPJ);
+  /* ═══ a virada: meia-noite de São Paulo (e não 21h do dia 29, que é a meia-noite de Londres) ═══ */
+  assert.ok(/^⚠️ FALTAM 1 DIA\(S\)/.test(aviso('2026-10-29T23:59:59-03:00')), 'às 23:59 do dia 29 ainda falta: ' + aviso('2026-10-29T23:59:59-03:00'));
+  assert.ok(/^⚠️ FALTAM 1 DIA/.test(aviso('2026-10-29T21:30:00-03:00')), 'às 21:30 do dia 29 o prazo não passou');
+  assert.ok(/JA EXIGE O CNPJ/.test(aviso('2026-10-30T00:00:00-03:00')), 'à meia-noite do dia 30, passou');
+  /* ═══ as fases, sem a env ═══ */
+  assert.strictEqual(aviso('2026-09-16T12:00:00-03:00'), '', 'setembro: silêncio'); assert.strictEqual(aviso('2026-10-24T12:00:00-03:00'), '', '24/10: ainda');
+  let a = aviso('2026-10-27T12:00:00-03:00');
+  assert.ok(/FALTAM 3 DIA/.test(a) && /NAO ligue FBS_ENVIAR_CNPJ=1 ainda/.test(a) && /RECUSA o campo/.test(a) && /No dia 30, ligue/.test(a), 'nos 5 dias antes: prepara, e diz pra NÃO ligar: ' + a);
+  for (const d of ['2026-10-31', '2026-11-15', '2027-03-01']) { a = aviso(d + 'T12:00:00-03:00', DITO); assert.ok(/JA EXIGE O CNPJ/.test(a) && /FBS_ENVIAR_CNPJ=1 NAO esta ligado/.test(a) && /Environment/.test(a), d + ' sem a env: alerta, até ligar: ' + a); }
+  /* ═══ com a env ligada ═══ */
+  a = aviso('2026-09-16T12:00:00-03:00', Object.assign({}, LIGADA, DITO));
+  assert.ok(/esta LIGADO/.test(a) && /PARADA/.test(a) && /DESLIGUE a env/.test(a), 'antes da data, ligada: o pior estado (o caso de 16/09) — ' + a);
+  assert.strictEqual(aviso('2026-10-31T12:00:00-03:00', Object.assign({}, LIGADA, DITO)), '', 'depois da data, ligada e com CNPJ: resolvido');
+  a = aviso('2026-10-31T12:00:00-03:00', LIGADA);
+  assert.ok(/esta loja NAO TEM CNPJ/.test(a) && /FBS_CNPJ_AMB/.test(a) && !/NAO esta ligado/.test(a), 'ligada e sem CNPJ: aponta o que falta, não a env que já está ligada — ' + a);
+  /* o CNPJ descoberto nas notas já importadas também resolve */
+  fs.writeFileSync(path.join(NF, '_importado-amb.json'), JSON.stringify({ saida: [chave], entrada: [] }));
+  assert.strictEqual(aviso('2026-10-31T12:00:00-03:00', LIGADA), '', 'o CNPJ do histórico vale'); fs.unlinkSync(path.join(NF, '_importado-amb.json'));
+  /* loja que declarou não usar o Full não recebe alerta que não é dela */
+  for (const env of [{ GOOD_SYNC_FBS: '0' }, Object.assign({ GOOD_SYNC_FBS: '0' }, LIGADA)]) for (const d of ['2026-09-16', '2026-10-27', '2026-11-15']) assert.strictEqual(aviso(d + 'T12:00:00-03:00', env, 'good'), '', d);
+  assert.ok(aviso('2026-11-15T12:00:00-03:00', {}, 'good'), 'sem declarar, recebe');
 
-// ── a data está no código ───────────────────────────────────────────
-{
-  // ⚠️ b-tdz2: a data ganhou hora (03:00 UTC = 00:00 em Sao Paulo).
-  //
-  // `Date.UTC(2026,9,30)` chegava a zero as 21:00 de 29/10 em SP — nas 3
-  // horas finais do dia 29 o aviso ja diria "atrasado", e o dono acharia
-  // que perdeu o prazo tendo um dia inteiro pela frente.
-  ok(/const CNPJ_OBRIGATORIO_EM = Date\.UTC\(2026, 9, 30, 3, 0, 0\)/.test(src),
-     '⚠️ a data e 00:00 de 30/10 em SAO PAULO (03:00 UTC), nao UTC puro');
-  ok(/function avisoPrazoCnpj\(loja\)/.test(src),
-     'ha uma funcao que decide o aviso');
-}
+  /* ═══ a rotina leva o aviso em TODA saída, e grita no log (é o que o cron tem) ═══ */
+  let gerar = () => ({ ok: true, data: { result_list: [{ request_id: 1 }] } }), estado = 'AVAILABLE';
+  shopee.shopeeApiCall = async (l, api) => (/generate_fbs/.test(api) ? gerar() : /get_fbs/.test(api) ? { ok: true, data: { result_list: [{ request_id: 1, status: estado, error_msg: estado === 'AVAILABLE' ? undefined : 'x' }] } } : { ok: true, data: { response: [{ request_id: 1, file_link: 'http://cdn/1' }] } });
+  const z = new AdmZip(); z.addFile('NFe' + chave + '.xml', Buffer.from('<NFe><infNFe Id="NFe' + chave + '"><ide><tpNF>1</tpNF></ide><emit><CNPJ>' + CNPJ + '</CNPJ></emit></infNFe></NFe>')); zip = z.toBuffer();
+  const rodar = (env, iso) => { avisos.length = 0; return com(env || {}, iso || '2026-11-15T12:00:00-03:00', () => fbs.rotina(getConfigLoja('amb'), {})); };
+  const leva = (r, qual) => { assert.ok(/JA EXIGE O CNPJ/.test(r.aviso_prazo || ''), qual + ': o aviso vai na resposta — ' + JSON.stringify(r).slice(0, 300)); assert.ok(avisos.some((x) => /^\[amb FBS\] .*JA EXIGE O CNPJ/.test(x)), qual + ': e no log'); };
+  let r = await rodar(DITO); assert.strictEqual(r.novas.saida, 1); leva(r, 'com o ZIP baixado (o caso mais comum, onde ele sumia)');
+  r = await rodar(Object.assign({}, LIGADA, DITO)); assert.deepStrictEqual([r.ok, r.aviso_prazo, avisos.filter((x) => /CNPJ/.test(x))], [true, null, []], 'resolvido: silêncio');
+  zip = new AdmZip().toBuffer(); estado = 'FAILED'; r = await rodar(DITO); assert.ok(r.sem_documento); leva(r, 'sem documento pronto'); estado = 'AVAILABLE';
+  gerar = () => ({ ok: true, data: { result_list: [] } }); r = await rodar(DITO); assert.ok(r.sem_documento); leva(r, 'nenhuma nota no período');
+  gerar = () => ({ ok: false, data: { error: 'system_busy' } }); r = await rodar(DITO); assert.ok(/system_busy/.test(r.erro_api)); leva(r, 'recusa temporária');
+  r = await rodar({ AMB_SYNC_FBS: '0' }); assert.deepStrictEqual([r.sem_full, r.aviso_prazo], [true, null], 'empresa sem Full: sai limpa (a 1ª versão quebrava aqui, com o aviso usado antes de existir)');
 
-// ── ⚠️ e o aviso APARECE (log + campo da resposta) ──────────────────
-//
-// Aviso que ninguém vê não serve. Vai nos dois: o log pega o cron (4x/dia),
-// o campo pega o painel (que ele abre para trabalhar).
-{
-  ok(/const avisoPrazo = avisoPrazoCnpj\(loja\);/.test(src),
-     'a rotina calcula o aviso');
-  ok(/console\.warn\(`\[\$\{loja\.key\} FBS\] \$\{avisoPrazo\}`\)/.test(src),
-     '  e grita no LOG (pega o cron)');
-  ok((src.match(/aviso_prazo: avisoPrazo/g) || []).length >= 4,
-     '  ⚠️ e vai em TODAS as saidas da rotina (pega o painel)');
-
-  // ⚠️ e está dentro de `rotina`, não de outra função — errei isso na 1ª vez
-  const i = src.indexOf('const avisoPrazo = avisoPrazoCnpj(loja)');
-  const j = src.lastIndexOf('async function ', i);
-  ok(/async function rotina/.test(src.slice(j, j + 30)),
-     '  ⚠️ dentro de `rotina()` (a 1a versao caiu em `fbsBaixar`)');
-
-  // ⚠️ E ANTES DE QUALQUER `return` — TDZ.
-  //
-  // A 2a versao declarava depois do gate "empresa sem Full", que RETORNA
-  // usando o campo: `Cannot access 'avisoPrazo' before initialization`.
-  //
-  // 📌 `node --check` NAO pega: e sintaxe valida, erro so em runtime. Quem
-  // pegou foi o `fbs-sem-full`, que exercita o unico caminho que passa ali.
-  const iRotina = src.indexOf('async function rotina(loja, opts = {})');
-  const iDecl = src.indexOf('const avisoPrazo = avisoPrazoCnpj(loja)', iRotina);
-  const iPrimeiroReturn = src.indexOf('return {', iRotina);
-  ok(iDecl > 0 && iDecl < iPrimeiroReturn,
-     '  ⚠️ e ANTES do 1o `return` da funcao (TDZ — o `node --check` nao pega)');
-}
-
-// ── as fases, exercitadas ───────────────────────────────────────────
-{
-  const EM = Date.UTC(2026, 9, 30, 3, 0, 0);   // 00:00 em SP
-  const aviso = (quando, ligado) => {
-    if (ligado) return null;
-    const d = Math.ceil((EM - Date.parse(quando)) / 864e5);
-    if (d > 5) return null;
-    return d > 0 ? `faltam ${d}` : 'atrasado';
+  /* ═══ as rotas remontam a resposta: o aviso tem que chegar na extensão e no painel ═══ */
+  const porta = await new Promise((ok) => { const s = net.createServer(); s.listen(0, () => { const p = s.address().port; s.close(() => ok(p)); }); });
+  const arq = path.join(dir, 'shopee.json'); fs.writeFileSync(arq, JSON.stringify({ '/api/v2/order/generate_fbs_invoices': { result_list: [] } }));
+  fs.mkdirSync(path.join(dir, 'amb'), { recursive: true }); fs.writeFileSync(path.join(dir, 'amb', 'tokens-shopee.json'), JSON.stringify({ access_token: 'tk', refresh_token: 'rf', shop_id: '9', expires_at: Date.now() + 86400000 }));
+  const subir = async (extra) => {
+    const env = Object.assign({ PATH: process.env.PATH, HOME: dir, TMPDIR: dir, PORT: String(porta), NODE_ENV: 'test', PULAR_CRON: '1', DATA_DIR: dir, FBS_NF_DIR: NF, FBS_DOC_TYPES: '4', ADMIN_KEY: 'chave-do-teste-1', INTERNAL_KEY: 'chave-do-teste-2', AMB_SYNC_SHOPEE_PARTNER_ID: '1001', AMB_SYNC_SHOPEE_PARTNER_KEY: 'pk-de-teste', SHOPEE_FALSA: arq }, extra);
+    const srv = spawn(process.execPath, ['-r', path.join(__dirname, '_shopee-falsa.js'), 'server.js'], { cwd: path.join(__dirname, '..'), env, stdio: 'ignore' });
+    const pedir = (cam) => new Promise((ok, nok) => { http.get({ host: '127.0.0.1', port: porta, path: cam, headers: { 'x-internal-key': 'chave-do-teste-2' }, agent: false }, (x) => { let b = ''; x.on('data', (d) => { b += d; }); x.on('end', () => ok(b)); }).on('error', nok); });
+    for (let i = 0; ; i++) { try { await pedir('/health'); break; } catch (e) { if (i > 150) { srv.kill('SIGKILL'); throw new Error('nao subiu'); } await new Promise((ok) => esperaReal(ok, 100)); } }
+    return { pedir, json: async (c) => JSON.parse(await pedir(c)), fechar: () => new Promise((ok) => { srv.on('exit', ok); srv.kill('SIGKILL'); }) };
   };
+  const ROTAS = ['/amb/fbs/pendentes', '/amb/fbs/ext/estado', '/amb/fbs/ext/buscar'];   /* o painel; a extensão ao abrir o Bling; o Ctrl+Alt+S */
+  let s = await subir({}), html, comAviso;
+  try {
+    for (const c of ROTAS) { const j = await s.json(c); assert.ok(j.ok && /JA EXIGE O CNPJ/.test(j.aviso_prazo || ''), c + ' leva o aviso: ' + JSON.stringify(j).slice(0, 300)); }
+    comAviso = await s.json(ROTAS[0]); html = await s.pedir('/amb/fbs/painel?k=chave-do-teste-1');
+  } finally { await s.fechar(); }
+  s = await subir(Object.assign({}, LIGADA, DITO)); let semAviso;
+  try { for (const c of ROTAS) assert.strictEqual((await s.json(c)).aviso_prazo, null, c + ': resolvido, sem aviso'); semAviso = await s.json(ROTAS[0]); } finally { await s.fechar(); }
 
-  ok(aviso('2026-09-16T12:00:00Z', false) === null,
-     'hoje: silencio (a Shopee ainda recusa o campo)');
-  ok(aviso('2026-10-24T12:00:00Z', false) === null,
-     '  24/10: ainda silencio');
-  ok(/^faltam/.test(aviso('2026-10-27T12:00:00Z', false) || ''),
-     '⚠️ 27/10: AVISA, com 5 dias de folga pra ligar e conferir');
-  ok(aviso('2026-10-31T12:00:00Z', false) === 'atrasado',
-     '⚠️ 31/10 sem a env: ALERTA de atrasado (a busca ja falha)');
-  ok(aviso('2026-11-15T12:00:00Z', false) === 'atrasado',
-     '  e continua alertando enquanto nao ligar');
-
-  // ⚠️ e para de encher quando resolvido
-  ok(aviso('2026-11-15T12:00:00Z', true) === null,
-     '  ⚠️ com a env ligada: silencio (nao vira ruido de fundo)');
-
-  // ⚠️ LIGADO NAO E O MESMO QUE RESOLVIDO (Codex, P2).
-  //
-  // Se a env esta ligada mas a loja nao tem CNPJ (empresa nova no Full, sem
-  // nota importada e sem override), o pedido vai SEM o campo e a Shopee
-  // recusa. Eu calava o aviso justamente nesse caso.
-  // ⚠️ b-av7: a condicao ganhou a DATA. Antes era `ligado && cnpjDaLoja(...)`
-  // — e isso calava justamente no estado mais perigoso (env ligada ANTES de
-  // 30/10, com a Shopee recusando e a importacao parada).
-  ok(/if \(jaVale && ligado && temCnpj\) return null;/.test(src),
-     '⚠️ so cala DEPOIS da data, com env ligada E com CNPJ');
-  ok(!/if \(ligado\) return null;/.test(src),
-     '  (a versao que calava so pela env saiu)');
-}
-
-// ── ⚠️ e o aviso vai no retorno de SUCESSO ──────────────────────────
-//
-// Era o caso MAIS COMUM — Shopee responde, ha notas, tudo certo — e era
-// justamente aí que o lembrete sumia do painel. Só aparecia quando algo dava
-// errado, que é quando ele menos ajuda.
-{
-  const iSucesso = src.lastIndexOf('return {\n      ok: true,');
-  const bloco = iSucesso > 0 ? src.slice(iSucesso, iSucesso + 400) : '';
-  ok(/aviso_prazo: avisoPrazo,/.test(bloco),
-     '⚠️ o retorno de SUCESSO leva o aviso (era onde sumia)');
-}
-
-// ── e o `estadoAtual` calcula o proprio ─────────────────────────────
-//
-// ⚠️ Minha substituicao em massa pos `avisoPrazo` num `return` de OUTRA
-// funcao, onde a variavel nao existe: `/fbs/ext/estado` devolveria HTTP 500
-// pra quem nao tem ZIP ainda.
-{
-  /* 16/12/2026: o estadoAtual monta a base com o aviso (vale com e sem ZIP em disco — Codex A246) */
-  ok(/function estadoAtual\(loja\) \{[\s\S]{0,200}aviso_prazo: avisoPrazoCnpj\(loja\)/.test(src),
-     '⚠️ `estadoAtual` CALCULA o aviso (nao usa variavel de outra funcao)');
-}
-
-// ── ⚠️ e o aviso CHEGA na extensão ──────────────────────────────────
-//
-// As rotas `/fbs/ext/estado` e `/fbs/ext/buscar` REMONTAM o JSON — campo
-// novo do motor não chega sozinho. O aviso morreria ali, e a extensão é
-// onde o dono trabalha: o lugar que mais importa.
-{
-  const srv = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  ok((srv.match(/aviso_prazo/g) || []).length >= 2,
-     '⚠️ as 2 rotas da extensao repassam o aviso');
-  ok(/aviso_prazo: st\.aviso_prazo \|\| null/.test(srv),
-     '  /fbs/ext/estado (o que ela chama ao abrir o Bling)');
-  ok(/aviso_prazo: r\.aviso_prazo \|\| null/.test(srv),
-     '  /fbs/ext/buscar (o Ctrl+Alt+S)');
-}
-
-// ── e loja SEM Full não recebe este aviso ───────────────────────────
-//
-// ⚠️ Quem declarou `<PREFIXO>_FBS=0` não usa Shopee Full — receberia alerta
-// urgente sobre um prazo que não a atinge. Alerta que não cabe é como
-// vermelho falso em teste: ensina a ignorar o que importa.
-{
-  ok(/if \(String\(loja && loja\.fbs\) === 'nao'\) return null;/.test(src),
-     '⚠️ loja com `_FBS=0` nao recebe o aviso do CNPJ');
-}
-
-// ── ⚠️ e depois do prazo a mensagem distingue os 2 motivos ──────────
-//
-// Minha versão só falava de "env desligada" — e mandaria ligar uma env que
-// JÁ está ligada, deixando o dono girando.
-{
-  // ⚠️ o texto quebra entre linhas no fonte (template literal concatenado),
-  // entao procuro o pedaco que fica inteiro numa linha
-  // ⚠️ b-av4: os DOIS momentos precisam distinguir — antes e depois do prazo.
-  //
-  // Eu corrigi so o "depois". Nos 5 dias ANTES, uma loja com a env ja ligada
-  // mas sem CNPJ ouviria "ligue a env" — que ja esta ligada — e gastaria a
-  // janela inteira de preparacao sem descobrir o que falta.
-  //
-  // 📌 A janela existe PRA ISSO. Mandar pro lugar errado a anula.
-  const vezes = (src.match(/NAO TEM CNPJ/g) || []).length;
-  ok(vezes >= 2,
-     `⚠️ a distincao aparece nos 2 momentos (antes e depois) — achei ${vezes}`);
-  ok(/FBS_CNPJ_\$\{String\(loja\.key/.test(src),
-     '  apontando a env do CNPJ, nao a de ligar');
-  ok(/NAO esta `\n\s*\+ `ligado/.test(src) || /NAO esta .+ligado/.test(src),
-     '  e env desligada: aponta a env');
-}
-
-// ── ⚠️ e o PAINEL mostra, sem precisar clicar em "Buscar notas" ─────
-//
-// Abrir `/fbs/painel` chama `listar()`, que bate em `/fbs/pendentes` — e
-// essa rota não passa pela `rotina()`. Quem abre o painel e baixa um ZIP já
-// pronto (o uso MAIS comum: o cron deixou pronto, o dono só baixa) nunca
-// veria o lembrete.
-{
-  const srv = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  ok(/aviso_prazo: fbsNf\.avisoPrazoCnpj\(req\.loja\)/.test(srv),
-     '⚠️ /fbs/pendentes CALCULA o aviso (nao passa pela rotina)');
-  ok(/if \(j\.aviso_prazo\)/.test(srv),
-     '  e o painel PINTA (rota que devolve sem tela que mostra nao serve)');
-
-  // ⚠️ e a função está exportada — senão a rota chamaria algo inexistente
-  const mod = fs.readFileSync(
-    path.join(__dirname, '..', 'modules', 'fbs-nf.js'), 'utf8');
-  const iExp = mod.lastIndexOf('module.exports = {');
-  ok(/avisoPrazoCnpj,/.test(mod.slice(iExp)),
-     '  ⚠️ e `avisoPrazoCnpj` esta EXPORTADA (senao o painel quebra)');
-}
-
-// ── ⚠️ e o aviso NÃO manda ligar antes da data ──────────────────────
-//
-// Contradição minha: a Shopee **só aceita** o campo a partir de 30/10 —
-// provado em produção (o dono ligou a env e levou
-// `ERROR_SP_SERVICE_UNEXPECTED_V2`, com a importação parada até apagar).
-//
-// ⚠️ E eu mandava ligar nos 5 dias ANTES. Seguir o meu próprio aviso
-// quebraria a importação hoje, para prevenir algo que só acontece depois.
-{
-  ok(/NAO ligue \$\{env\} ainda/.test(src),
-     '⚠️ nos 5 dias antes, o aviso diz pra NAO ligar ainda');
-  ok(/antes da data a Shopee `\n\s*\+ `RECUSA o campo/.test(src) || /RECUSA o campo/.test(src),
-     '  explicando que a Shopee recusa antes da data');
-  ok(/No dia 30, ligue e rode uma `\n?\s*\+?\s*`?busca/.test(src) || /No dia 30, ligue/.test(src),
-     '  e dizendo o que fazer NO dia');
-}
-
-// ── e a faixa SOME quando o aviso passa ─────────────────────────────
-//
-// ⚠️ Se ela ficar, o dono resolve, recarrega, vê a faixa velha e acha que
-// não adiantou — e pode mexer de novo em algo que já estava certo.
-{
-  const srv = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  ok(/if \(!j\.aviso_prazo\) \{/.test(srv),
-     '⚠️ o painel REMOVE a faixa quando o aviso some');
-  ok(/velho\.parentNode\.removeChild\(velho\)/.test(srv),
-     '  tirando o elemento do DOM');
-}
-
-// ── ⚠️ "ligado + com CNPJ" só é bom DEPOIS da data ──────────────────
-//
-// Eu calava o aviso sempre que a env estivesse ligada com CNPJ. Mas ANTES de
-// 30/10 esse é o PIOR estado: o `fbsGerar` manda o campo, a Shopee RECUSA
-// (provado em produção hoje) e a importação está PARADA — e era justamente
-// aí que eu ficava calado.
-//
-// 📌 Quem mais precisa do aviso era quem menos recebia. É o estado que o
-// dono viveu hoje.
-{
-  ok(/if \(!jaVale && ligado\) \{/.test(src),
-     '⚠️ antes da data, env LIGADA gera alerta (nao silencio)');
-  ok(/DESLIGUE a env no Render/.test(src),
-     '  mandando DESLIGAR, que e a acao certa agora');
-  ok(/if \(jaVale && ligado && temCnpj\) return null;/.test(src),
-     '  ⚠️ e so cala DEPOIS da data (era `ligado && temCnpj`, sem data)');
-
-  // a matriz inteira
-  const EM = Date.UTC(2026, 9, 30, 3, 0, 0);
-  const decidir = (iso, ligado) => {
-    const t = Date.parse(iso);
-    const jaVale = t >= EM;
-    if (!jaVale && ligado) return 'desligue';
-    if (jaVale && ligado) return null;
-    const d = Math.ceil((EM - t) / 864e5);
-    if (d > 5) return null;
-    return d > 0 ? 'nao ligue ainda' : 'ligue agora';
-  };
-
-  ok(decidir('2026-09-16T12:00:00Z', true) === 'desligue',
-     '  hoje com env ligada: DESLIGUE (o caso real de 16/09)');
-  ok(decidir('2026-09-16T12:00:00Z', false) === null,
-     '  hoje sem env: silencio');
-  ok(decidir('2026-10-27T12:00:00Z', false) === 'nao ligue ainda',
-     '  27/10 sem env: prepara, sem mandar ligar');
-  ok(decidir('2026-10-31T12:00:00Z', false) === 'ligue agora',
-     '  31/10 sem env: ligue');
-  ok(decidir('2026-10-31T12:00:00Z', true) === null,
-     '  31/10 com env: silencio (resolvido)');
-}
-
-console.log('');
-console.log(falhas === 0 ? '=== TODOS OS CASOS PASSARAM' : '=== ' + falhas + ' FALHA(S)');
-process.exit(falhas ? 1 : 0);
+  /* ═══ o painel: a faixa aparece ao abrir, sem clicar em Buscar, e some quando resolve ═══ */
+  const script = (/<script>([\s\S]*?)<\/script>/.exec(html) || [])[1]; assert.ok(script && /function listar/.test(script), 'achei o script do painel: ' + html.slice(0, 200));
+  const nos = {}; const no = (id) => { const n = { id, style: {}, innerHTML: '', textContent: '', parentNode: null }; return n; };
+  const corpo = { insertBefore: (n) => { n.parentNode = corpo; nos[n.id] = n; }, removeChild: (n) => { n.parentNode = null; delete nos[n.id]; } };
+  for (const id of ['lista', 'msg']) { nos[id] = no(id); nos[id].parentNode = corpo; }
+  let resposta = comAviso;
+  const tela = vm.createContext({ document: { getElementById: (id) => nos[id] || null, createElement: () => no('') }, location: { search: '?k=x' }, URLSearchParams, encodeURIComponent, console, fetch: async () => ({ ok: true, json: async () => resposta }) });
+  vm.runInContext(script, tela); await vm.runInContext('listar()', tela);
+  assert.ok(nos.avisoPrazo && nos.avisoPrazo.textContent === comAviso.aviso_prazo, 'a faixa está na tela');
+  await vm.runInContext('listar()', tela); assert.ok(nos.avisoPrazo, 'e uma só, na segunda leitura');
+  resposta = semAviso; await vm.runInContext('listar()', tela); assert.strictEqual(nos.avisoPrazo, undefined, 'resolveu: a faixa sai (senão ele acha que não adiantou)');
+  console.warn = cw; cl('=== TODOS OS CASOS PASSARAM (o aviso do CNPJ do Full)');
+  process.exit(0);
+})().catch((e) => { process.stderr.write('FALHOU: ' + ((e && e.stack) || e) + '\n'); process.exit(1); });
