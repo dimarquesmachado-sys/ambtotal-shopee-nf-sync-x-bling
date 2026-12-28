@@ -7,6 +7,7 @@ const bling = require('./bling-api');
 const log = require('./supabase-log');
 const conf = require('./shopee-nf-conferencia');
 const trava = require('./trava-por-loja');
+const estado = require('./estado-do-ciclo');
 
 /* 28/12/2026 (Codex A275 — "Uma loja lenta segura o cron e as operações manuais das três"): as lojas eram atendidas uma depois da outra, sob uma
    trava só, e cada NF nova parava o ciclo 30 s esperando a Shopee validar: dez NFs na primeira loja eram 5 minutos antes de a segunda começar.
@@ -195,7 +196,7 @@ async function qualNotaEstaLa(loja, orderSn, nf) {
   if (r === 'diverge') return { tipo: 'diverge', motivo: 'a Shopee tem OUTRA nota neste pedido (' + (la.number ? 'NF ' + la.number + ', ' : '') + 'chave final ' + fim(la.access_key) + '); a desta venda e a NF ' + nf.numero + ' (final ' + fim(nf.chave) + ') — trocar no Seller Center' };
   let nossa = conf.notaQueEnviamos(loja.key, orderSn);
   if (!nossa && typeof log.lerLogDoDisco === 'function') {
-    const reg = log.lerLogDoDisco(400).find(x => x && x.order_sn === orderSn && x.etapa === 'upload_invoice' && x.status === 'sucesso' && x.chave_acesso);
+    const reg = log.lerLogDoDisco(400).find(x => x && x.order_sn === orderSn && (!x.loja || x.loja === loja.key) && x.etapa === 'upload_invoice' && x.status === 'sucesso' && x.chave_acesso);
     nossa = reg ? String(reg.chave_acesso).replace(/\D/g, '') : null;
   }
   if (nossa && nossa === String(nf.chave).replace(/\D/g, '')) return { tipo: 'confere', motivo: 'e a que nos subimos (NF ' + nf.numero + ')' };
@@ -234,12 +235,28 @@ function porEspera(lojaKey, lista) {
   return lista.slice().sort((a, b) => (agora.get(a.order_sn) || 0) - (agora.get(b.order_sn) || 0));
 }
 
+/* (Codex #61) os que ficaram pra trás e não estão nas listas (que só cobrem 7 dias): pergunta por eles, em vez de supor que foram resolvidos.
+   DEPOIS dos pedidos do dia e uma consulta por ciclo (o tempo do ciclo é dos que estão nas listas); os que esperam a resposta há mais tempo na frente */
+async function perguntarPelosDeFora(loja, resultado) {
+  const naLista = new Set(resultado.na_lista), pend = estado.ler(loja.key).pendentes || {};
+  const fora = Object.keys(pend).filter(sn => !naLista.has(sn)).sort((a, b) => String(pend[a].perguntado_em || '').localeCompare(String(pend[b].perguntado_em || '')));
+  const sit = fora.length && typeof shopee.situacaoDosPedidos === 'function' ? await shopee.situacaoDosPedidos(loja, fora) : new Map();
+  Object.defineProperty(resultado, 'fora_da_lista', { value: Object.fromEntries(sit), enumerable: false });
+}
+
 // Ciclo de UMA loja.
-async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = {}) {
+async function cicloLoja(loja, opts = {}) {
+  const resultado = await cicloDaLista(loja, opts);
+  if (!opts.dryRun) await perguntarPelosDeFora(loja, resultado);
+  return resultado;
+}
+
+async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = {}) {
   const acaba = Date.now() + orcamentoMs;
   const resultado = {
     loja: loja.key,
-    detectados: 0, processados: 0, sucessos: 0, erros: 0, detalhes: []
+    detectados: 0, processados: 0, sucessos: 0, erros: 0, detalhes: [],
+    listas: { aguardando_nf: null, prontos: null }   // (28/12, A276) null = lida; texto = o erro
   };
 
   console.log(`[sync-engine][${loja.key}] === Iniciando ciclo ===`);
@@ -247,30 +264,35 @@ async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = 
   // Busca 2 grupos:
   // 1) INVOICE_PENDING: pedidos que precisam ter a NF enviada (+ organizar envio depois)
   // 2) READY_TO_SHIP: pedidos que ja tem NF mas podem ter envio nao organizado
-  let pendentesNf = [];
-  let readyToShip = [];
-  try {
-    pendentesNf = await shopee.listarPedidosPendentesNf(loja, 7);
-  } catch (e) {
-    console.error(`[sync-engine][${loja.key}] Erro listando INVOICE_PENDING:`, e.message);
-    resultado.erro_geral = e.message;
-    return resultado;
-  }
-  try {
-    readyToShip = await shopee.listarPedidosReadyToShip(loja, 7);
-  } catch (e) {
-    console.error(`[sync-engine][${loja.key}] Erro listando READY_TO_SHIP:`, e.message);
-    // nao aborta - segue com os INVOICE_PENDING ao menos
-  }
+  /* 28/12/2026 (Codex A276): a lista que falhou CONTA como erro e fica no estado da loja (estado-do-ciclo.js); a outra segue — antes, sem a dos
+     que esperam NF nada rodava, e sem a dos prontos o resumo dizia "nenhum pendente, zero erros" */
+  const falhou = (qual, nome, motivo) => {
+    console.error(`[sync-engine][${loja.key}] Erro listando ${nome}:`, motivo);
+    resultado.listas[qual] = motivo.slice(0, 300);
+    resultado.erros++;
+    resultado.erro_geral = [resultado.erro_geral, nome + ': ' + resultado.listas[qual]].filter(Boolean).join(' | ');
+  };
+  const listar = async (qual, nome, fn) => {
+    try {
+      const l = await fn();
+      if (!l.truncado) return l;
+      /* (Codex #61) veio pela metade: o que veio é feito, mas a lista não foi lida inteira */
+      falhou(qual, nome, 'a lista veio incompleta (' + l.truncado.map(t => t.motivo).join(', ').slice(0, 120) + ')');
+      return l;
+    } catch (e) { falhou(qual, nome, String(e.message || e)); return []; }
+  };
+  const pendentesNf = await listar('aguardando_nf', 'INVOICE_PENDING', () => shopee.listarPedidosPendentesNf(loja, 7));
+  const readyToShip = await listar('prontos', 'READY_TO_SHIP', () => shopee.listarPedidosReadyToShip(loja, 7));
 
   // Junta as duas listas sem duplicar order_sn
   const mapa = new Map();
   for (const p of pendentesNf) mapa.set(p.order_sn, p);
   for (const p of readyToShip) if (!mapa.has(p.order_sn)) mapa.set(p.order_sn, p);
   const listaPedidos = porEspera(loja.key, Array.from(mapa.values()));
+  Object.defineProperty(resultado, 'na_lista', { value: listaPedidos.map(p => p.order_sn), enumerable: false });   // (pro estado; fora da resposta)
 
   if (listaPedidos.length === 0) {
-    console.log(`[sync-engine][${loja.key}] Nenhum pedido pendente (NF ou envio)`);
+    console.log(`[sync-engine][${loja.key}] ` + (resultado.erro_geral ? 'nada pra fazer com o que deu pra ler — uma lista falhou' : 'Nenhum pedido pendente (NF ou envio)'));
     return resultado;
   }
 
@@ -329,7 +351,7 @@ async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = 
     await organizarOsProntos(false);
     if (Date.now() >= acaba) { adiar('o tempo do ciclo acabou'); break; }
     vez.set(orderSn, Date.now());
-    if (await log.jaSincronizado(orderSn, 6)) {
+    if (await log.jaSincronizado(orderSn, 6, loja.key)) {
       resultado.processados++;
       resultado.detalhes.push({ order_sn: orderSn, status: 'ja_sincronizado_recente' });
       continue;
@@ -377,7 +399,7 @@ async function cicloTodasLojas({ dryRun = false, orcamentoMs } = {}) {
     }
     try { resultado.lojas[loja.key] = await cicloLoja(loja, { dryRun, orcamentoMs }); }
     catch (e) { console.error(`[sync-engine][${loja.key}] ciclo falhou:`, e.message); resultado.lojas[loja.key] = { loja: loja.key, erro_geral: e.message }; }
-    finally { soltar(); }
+    finally { if (!dryRun) estado.anotar(loja.key, resultado.lojas[loja.key]); soltar(); }
   }));
 
   resultado.fim = new Date().toISOString();

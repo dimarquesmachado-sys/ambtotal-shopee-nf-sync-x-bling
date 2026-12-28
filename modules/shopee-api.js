@@ -120,9 +120,10 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {
 }
 
 // =============================================================================
-// TOKEN MANAGEMENT (por loja)
+// TOKEN MANAGEMENT (por loja) — a renovação mora em login-da-loja.js
 // =============================================================================
 
+const login = require('./login-da-loja');
 function ensureDir(file) {
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -130,6 +131,8 @@ function ensureDir(file) {
 
 function loadShopeeTokens(loja) {
   const file = loja.shopee.tokenFile;
+  const guardado = login.daMemoria({ arquivo: file, gravar: (t) => saveShopeeTokens(loja, t) });
+  if (guardado) return guardado;
   ensureDir(file);
   if (!fs.existsSync(file)) {
     const initial = { access_token: '', refresh_token: '', shop_id: '', expires_at: 0 };
@@ -143,6 +146,7 @@ function saveShopeeTokens(loja, tokens) {
   const file = loja.shopee.tokenFile;
   ensureDir(file);
   require('./gravar-inteiro').gravarInteiro(file, JSON.stringify(tokens, null, 2));   /* 26/12: uma queda no meio não estraga o login */
+  login.gravou(file);
 }
 
 function generateSign(loja, apiPath, timestamp, accessToken = null, shopId = null) {
@@ -156,8 +160,11 @@ function generateSign(loja, apiPath, timestamp, accessToken = null, shopId = nul
   return crypto.createHmac('sha256', partnerKey).update(baseString).digest('hex');
 }
 
-async function refreshShopeeToken(loja) {
-  const tokens = loadShopeeTokens(loja);
+/* 28/12/2026 (Codex A281): uma renovação por conta (modules/login-da-loja.js). `recusado` = o login de acesso que venceu */
+function refreshShopeeToken(loja, recusado) {
+  return login.renovar({ loja: loja.key, qual: 'Shopee', arquivo: loja.shopee.tokenFile, ler: () => loadShopeeTokens(loja), gravar: (t) => saveShopeeTokens(loja, t), pedir: (tokens) => pedirRenovacaoShopee(loja, tokens) }, recusado);
+}
+async function pedirRenovacaoShopee(loja, tokens) {
   if (!tokens.refresh_token || !tokens.shop_id) {
     throw new Error(`[${loja.key}] Shopee tokens ausentes. Faca OAuth inicial via /${loja.key}/setup-shopee.`);
   }
@@ -180,25 +187,15 @@ async function refreshShopeeToken(loja) {
     body: JSON.stringify(body)
   });
 
-  const data = await response.json();
-  if (data.error) throw new Error(`[${loja.key}] Shopee refresh falhou: ${JSON.stringify(data)}`);
-
-  const newTokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    shop_id: tokens.shop_id,
-    expires_at: Date.now() + (data.expire_in * 1000) - 60000
-  };
-
-  saveShopeeTokens(loja, newTokens);
-  console.log(`[shopee-api][${loja.key}] Access token renovado`);
-  return newTokens;
+  const data = await response.json().catch(() => null);
+  if (!data || data.error || Number(response.status) > 299) throw new Error(`[${loja.key}] Shopee refresh falhou: ${login.motivoDaRecusa(data, response.status)}`);
+  return login.conferirResposta(data, { prazo: 'expire_in', antigo: tokens, status: response.status });
 }
 
 async function getValidShopeeToken(loja) {
   let tokens = loadShopeeTokens(loja);
   if (!tokens.access_token || Date.now() >= tokens.expires_at) {
-    tokens = await refreshShopeeToken(loja);
+    tokens = await refreshShopeeToken(loja, tokens.access_token);
   }
   return tokens;
 }
@@ -334,6 +331,31 @@ async function listarPedidosPendentesNf(loja, diasAtras = 7) {
 // Pedidos prontos pra enviar (ja tem NF, podem precisar organizar envio/coleta)
 async function listarPedidosReadyToShip(loja, diasAtras = 7) {
   return listarPedidosPorStatus(loja, 'READY_TO_SHIP', diasAtras);
+}
+
+/* o volume já foi organizado? A Shopee marca `is_shipment_arranged`, ou o estado dele já passou da organização (coletado, entregue…) */
+const VOLUME_ORGANIZADO = new Set(['LOGISTICS_REQUEST_CREATED', 'LOGISTICS_PICKUP_DONE', 'LOGISTICS_PICKUP_RETRY', 'LOGISTICS_DELIVERY_DONE', 'LOGISTICS_DELIVERY_FAILED', 'LOGISTICS_LOST']);
+const volumeOrganizado = (p) => p.is_shipment_arranged === true || VOLUME_ORGANIZADO.has(p.fulfillment_status || p.logistics_status);
+
+/* 28/12/2026 (Codex #61): o pedido que o motor acompanha e saiu das listas foi mesmo resolvido? As listas só cobrem 7 dias de criação: não aparecer
+   nelas não quer dizer enviado. Até LOTE_SITUACAO pedidos por vez (uma consulta) → Map(order_sn → 'aberto' | 'fechado' | 'nao_sei') */
+const LOTE_SITUACAO = 50;
+const ACABOU = new Set(['COMPLETED', 'CANCELLED', 'TO_RETURN']), ANDOU = new Set(['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE']);
+function situacaoDoPedido(p) {
+  const st = String((p && p.order_status) || '').toUpperCase();
+  if (!st) return 'nao_sei';
+  if (ACABOU.has(st)) return 'fechado';
+  if (!ANDOU.has(st)) return 'aberto';   // (IN_CANCEL também: o cancelamento pode ser negado)
+  /* com mais de um volume, o pedido "processado" ainda pode ter um por organizar (a mesma regra do checarProntidaoEnvio) */
+  const vol = Array.isArray(p.package_list) ? p.package_list.filter(Boolean) : [];
+  if (!vol.length) return 'nao_sei';
+  return vol.length === 1 || vol.every(volumeOrganizado) ? 'fechado' : 'aberto';
+}
+async function situacaoDosPedidos(loja, sns) {
+  const lote = sns.slice(0, LOTE_SITUACAO), m = new Map(lote.map((s) => [s, 'nao_sei']));
+  try { for (const p of await buscarDetalhesPedidos(loja, lote, 'order_status,package_list')) if (p && m.has(p.order_sn)) m.set(p.order_sn, situacaoDoPedido(p)); }
+  catch (e) { console.warn(`[shopee-api][${loja.key}] situação dos pedidos acompanhados: ${String(e.message || e).slice(0, 160)}`); }
+  return m;
 }
 
 async function buscarDetalhesPedidos(loja, orderSnList, campos = 'invoice_data,item_list,shipping_carrier,recipient_address') {
@@ -518,7 +540,7 @@ async function checarProntidaoEnvio(loja, orderSn) {
      o motor registra pra conferência no Seller Center, com quantos volumes e quantos já estão organizados. */
   const pacotes = Array.isArray(pedido.package_list) ? pedido.package_list.filter(Boolean) : [];
   if (pacotes.length > 1) {
-    const organizados = pacotes.filter(p => p.is_shipment_arranged === true || p.fulfillment_status === 'LOGISTICS_REQUEST_CREATED').length;
+    const organizados = pacotes.filter(volumeOrganizado).length;
     console.log(`[checarProntidao][${loja.key}] order=${orderSn} ${pacotes.length} volumes, ${organizados} organizado(s)`);
     if (organizados === pacotes.length) return { pronto: false, jaArranjado: true, status: 'todos_volumes_organizados', volumes: pacotes.length };
     return { pronto: false, jaArranjado: false, multiVolume: true, volumes: pacotes.length, organizados, status: 'multi_volume' };
@@ -934,6 +956,7 @@ module.exports = {
   escrowPedido,
   conferirEscrow,
   refreshShopeeToken,
+  situacaoDosPedidos,
   getValidShopeeToken,
   loadShopeeTokens,
   saveShopeeTokens,
