@@ -49,7 +49,7 @@ const setTimeoutReal = global.setTimeout;
 global.setTimeout = (fn, ms) => setTimeoutReal(fn, ms >= 1000 ? 0 : ms);
 
 const DET = '/api/v2/order/get_order_detail', UP = '/api/v2/order/upload_invoice_doc', SP = '/api/v2/logistics/get_shipping_parameter', SHIP = '/api/v2/logistics/ship_order';
-const pedido = (order_status, pkg) => JSON.stringify({ error: '', response: { order_list: [Object.assign({ order_sn: 'SN1', order_status }, pkg ? { package_list: [pkg] } : {})] } });
+const pedido = (order_status, pkg) => JSON.stringify({ error: '', response: { order_list: [Object.assign({ order_sn: 'SN1', order_status, fulfillment_flag: 'fulfilled_by_local_seller' }, pkg ? { package_list: [pkg] } : {})] } });
 const pronto = pedido('READY_TO_SHIP', { fulfillment_status: 'LOGISTICS_READY', is_shipment_arranged: false });
 
 (async () => {
@@ -95,7 +95,8 @@ const pronto = pedido('READY_TO_SHIP', { fulfillment_status: 'LOGISTICS_READY', 
   ok(r.pronto === false && r.desconhecido === true, 'a resposta de OUTRO pedido nao decide este (' + JSON.stringify(r) + ')');
   /* o motor com a consulta falhando: nao organiza */
   sh.chamadas.length = 0; registros.length = 0;
-  sh.rotas = { [UP]: [200, JSON.stringify({ error: '', response: {} })], [DET]: [503, '{}'], [SP]: [200, JSON.stringify({ error: '', response: { info_needed: {} } })], [SHIP]: [200, JSON.stringify({ error: '', response: {} })] };
+  /* (28/12, Codex A256: a 1a leitura do pedido e a de quem envia; a que falha aqui e a da prontidao) */
+  sh.rotas = { [UP]: [200, JSON.stringify({ error: '', response: {} })], [DET]: (u) => (/fulfillment_flag/.test(u.searchParams.get('response_optional_fields')) ? resp(200, pronto) : resp(503, '{}')), [SP]: [200, JSON.stringify({ error: '', response: { info_needed: {} } })], [SHIP]: [200, JSON.stringify({ error: '', response: {} })] };
   r = await engine.processarPedido(loja, 'SN1');
   ok(r.status === 'aguardando_prontidao' && !sh.chamadas.includes(SHIP), 'o motor sem conseguir conferir: aguarda o proximo ciclo, zero ship_order (' + r.status + ')');
 

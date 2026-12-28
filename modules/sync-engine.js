@@ -5,10 +5,19 @@
 const shopee = require('./shopee-api');
 const bling = require('./bling-api');
 const log = require('./supabase-log');
+const conf = require('./shopee-nf-conferencia');
 const { lojasConfiguradas, getConfigLoja } = require('./lojas');
 
 // Processa o fluxo completo de UM pedido pra uma loja.
 async function processarPedido(loja, orderSn, opts = {}) {
+  /* 28/12/2026 (Codex A256 — "A NF de um pedido Full com vínculo no Bling segue o fluxo de envio próprio"): QUEM ENVIA vem antes de tudo. Só se
+     perguntava quando o Bling não tinha NF; com a nota ligada (conciliação ou à mão), o motor subia o XML e organizava uma remessa que é da
+     Shopee. Full: nada nosso a fazer. Sem dar pra saber (a consulta falhou, ou o pedido veio sem marcador): não escreve, confere no próximo
+     ciclo. O ciclo traz a resposta pronta, em lote (opts.logistica); o que faltar é perguntado aqui. */
+  let quem = opts.logistica && opts.logistica.get(orderSn);
+  if (!quem || quem.desconhecido) quem = await shopee.ehPedidoFull(loja, orderSn);
+  if (quem.full) return { order_sn: orderSn, loja: loja.key, status: 'full_shopee_ignorado', detalhe: 'Shopee Full (' + quem.motivo + '): envio e NF-e são da Shopee' };
+  if (quem.desconhecido) return { order_sn: orderSn, loja: loja.key, status: 'logistica_a_conferir', detalhe: 'não deu pra saber se o envio é nosso ou da Shopee (' + quem.motivo + ') — nada foi enviado, confiro no próximo ciclo' };
   /* 10/09: a busca sem janela via só os 10 pedidos mais RECENTES do Bling (o filtro
      numeroLoja é ignorado pela API — ver bling-api.js) — pedido de ontem já estava
      fora do topo e a rota manual respondia pedido_bling_nao_encontrado MESMO com o
@@ -34,37 +43,39 @@ async function processarPedido(loja, orderSn, opts = {}) {
 
   const nfeId = await bling.buscarNfPorPedido(loja, pedidoBling.id);
   if (!nfeId) {
-    /* 13/09: antes de gritar 'sem NF', conferir se é FULL — nesses a Shopee emite a NF-e e
-       despacha do armazém dela; a nota entra no Bling pelo XML que importamos, sem vínculo
-       com o pedido. Três alarmes de 11 a 13/09 eram exatamente isso. */
-    const ff = await shopee.ehPedidoFull(loja, orderSn);
-    if (ff.full) {
-      return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id,
-               status: 'full_shopee_ignorado', detalhe: 'Shopee Full (' + ff.motivo + '): envio e NF-e são da Shopee' };
-    }
+    /* (13/09: o Full também chega aqui sem NF — a Shopee emite a nota e despacha do armazém dela; desde 28/12 ele já saiu lá em cima) */
     return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, status: 'sem_nf_bling' };
   }
 
-  const nfData = await bling.baixarXmlAutorizado(loja, nfeId);
+  let nfData;
+  try { nfData = await bling.baixarXmlAutorizado(loja, nfeId); }
+  catch (e) {
+    /* 28/12 (A259): o XML não é o desta nota, ou veio quebrado — nada sobe, e o motivo fica registrado */
+    if (e && e.codigo === 'xml_nf_invalido') return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, status: 'xml_nf_invalido', detalhe: String(e.motivo || e.message).slice(0, 300) };
+    throw e;
+  }
 
   // Tenta subir a NF. Se ja existe na Shopee (erro de duplicada/ja enviada),
   // nao aborta - segue pro organizar envio, que pode ser o que falta.
-  let nfJaEstava = false;
+  let nfJaEstava = false, notaSemConferir = null;
   try {
     await shopee.uploadInvoice(loja, orderSn, nfData.xmlConteudo, nfData.chave, nfData.numero);
+    conf.anotarNotaEnviada(loja.key, orderSn, nfData.chave);   // (A257) a prova de qual nota subiu, pra quando a Shopee disser "ja tem"
     await log.logSync({
       order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId,
       chave_acesso: nfData.chave, status: 'sucesso', etapa: 'upload_invoice'
     });
   } catch (e) {
-    const msg = String(e.message || '');
-    // Erros que significam "a NF ja esta la" - nao sao falha real
-    if (msg.includes('arranged') || msg.includes('duplicat') || msg.includes('already')) {
-      nfJaEstava = true;
-      console.log(`[sync-engine][${loja.key}] NF ja estava na Shopee p/ ${orderSn}, seguindo pro envio`);
-    } else {
-      throw e; // erro real no upload, aborta
+    // "ja tem nota" nao e falha — mas TAMBEM NAO E PROVA de que a nota de la e a certa (28/12, Codex A257): confere qual e
+    if (conf.lerRecusaDaNota(e) !== 'ja_tem') throw e; // erro real no upload, aborta
+    nfJaEstava = true;
+    const c = await qualNotaEstaLa(loja, orderSn, nfData);
+    if (c.tipo === 'diverge') {
+      console.warn(`[sync-engine][${loja.key}] ${orderSn}: ${c.motivo} — envio NAO organizado`);
+      return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'nf_divergente_na_shopee', detalhe: c.motivo };
     }
+    if (c.tipo === 'sem_nota') notaSemConferir = c.motivo;
+    console.log(`[sync-engine][${loja.key}] NF ja estava na Shopee p/ ${orderSn}: ${c.motivo}`);
   }
 
   // Aguarda a Shopee processar a NF antes de checar prontidao (validacao SERPRO)
@@ -109,6 +120,11 @@ async function processarPedido(loja, orderSn, opts = {}) {
     return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'aguardando_prontidao', order_status: prontidao.status };
   }
 
+  if (notaSemConferir) {
+    /* 28/12 (A257): pronto pra organizar, mas ninguém confirmou que a nota de lá é a desta venda — não organiza sozinho */
+    return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'nf_a_conferir', detalhe: notaSemConferir };
+  }
+
   // Pedido READY_TO_SHIP -> organiza envio/coleta. Se falhar por estado, nao e erro real.
   try {
     await shopee.shipOrder(loja, orderSn);
@@ -135,6 +151,26 @@ async function processarPedido(loja, orderSn, opts = {}) {
   }
 
   return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'sucesso' };
+}
+
+/* 28/12/2026 (Codex A257): a Shopee disse que o pedido já tem nota. É a NF autorizada desta venda?
+   1º a nota que a própria Shopee mostra no pedido; se ela não disser, 2º a que ESTE serviço subiu e ela aceitou (guardada por pedido, ou no
+   registro dos últimos eventos). → { tipo: 'confere' | 'diverge' | 'sem_nota', motivo } */
+async function qualNotaEstaLa(loja, orderSn, nf) {
+  const fim = (c) => String(c || '').slice(-8);
+  let erro = null, la = null;
+  try { la = typeof shopee.notaDoPedido === 'function' ? await shopee.notaDoPedido(loja, orderSn) : null; } catch (e) { erro = String((e && e.message) || e).slice(0, 120); }
+  const r = conf.compararNota(la, nf);
+  if (r === 'confere') return { tipo: 'confere', motivo: 'a nota que a Shopee tem e a desta venda (NF ' + nf.numero + ')' };
+  if (r === 'diverge') return { tipo: 'diverge', motivo: 'a Shopee tem OUTRA nota neste pedido (' + (la.number ? 'NF ' + la.number + ', ' : '') + 'chave final ' + fim(la.access_key) + '); a desta venda e a NF ' + nf.numero + ' (final ' + fim(nf.chave) + ') — trocar no Seller Center' };
+  let nossa = conf.notaQueEnviamos(loja.key, orderSn);
+  if (!nossa && typeof log.lerLogDoDisco === 'function') {
+    const reg = log.lerLogDoDisco(400).find(x => x && x.order_sn === orderSn && x.etapa === 'upload_invoice' && x.status === 'sucesso' && x.chave_acesso);
+    nossa = reg ? String(reg.chave_acesso).replace(/\D/g, '') : null;
+  }
+  if (nossa && nossa === String(nf.chave).replace(/\D/g, '')) return { tipo: 'confere', motivo: 'e a que nos subimos (NF ' + nf.numero + ')' };
+  if (nossa) return { tipo: 'diverge', motivo: 'a nota que subimos antes (final ' + fim(nossa) + ') nao e a que esta no pedido do Bling agora (NF ' + nf.numero + ', final ' + fim(nf.chave) + ') — conferir no Seller Center' };
+  return { tipo: 'sem_nota', motivo: 'a Shopee diz que o pedido ja tem nota, mas nao ' + (erro ? 'consegui ler qual e (' + erro + ')' : 'mostra qual e') + ' — conferir no Seller Center se e a NF ' + nf.numero + ' antes de organizar o envio' };
 }
 
 // 10/12 — janela de datas da busca do ciclo no Bling. O order_sn da Shopee comeca com AAMMDD do dia da compra (no fuso
@@ -208,6 +244,9 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
 
   const acharNaJanela = bling.criarBuscaPorJanela(loja, janelaDosPedidos(listaPedidos.map(p => p.order_sn)));
 
+  /* 28/12 (Codex A256): quem envia cada pedido, em lote, antes de mexer em qualquer um */
+  const logistica = typeof shopee.logisticaDosPedidos === 'function' ? await shopee.logisticaDosPedidos(loja, listaPedidos.map(p => p.order_sn)) : null;
+
   for (const ped of listaPedidos) {
     const orderSn = ped.order_sn;
     resultado.processados++;
@@ -216,7 +255,7 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
         resultado.detalhes.push({ order_sn: orderSn, status: 'ja_sincronizado_recente' });
         continue;
       }
-      const r = await processarPedido(loja, orderSn, { acharNaJanela });
+      const r = await processarPedido(loja, orderSn, { acharNaJanela, logistica });
       if (r.status === 'sucesso') {
         resultado.sucessos++;
       } else {
