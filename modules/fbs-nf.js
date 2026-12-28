@@ -498,8 +498,20 @@ function montarZip(itens) {
    pelas duas pontas: "de que pedido é a NF X" e "qual a NF do pedido Y". É o que
    faltava quando o dono precisou garimpar a 757/série 5 pelo nome do cliente. */
 function arqDePara(lojaKey) { return path.join(NF_DIR, '_depara-pedido-' + lojaKey + '.json'); }
+/* 28/12/2026 (Codex A249 — "Falha de leitura pode apagar o histórico de vínculos ao gravar uma nota nova"): qualquer falha ao ler virava mapa
+   VAZIO, e a gravação seguinte trocava o arquivo inteiro só pelas notas da rodada — o vínculo das antigas não se refaz (o ZIP delas já
+   saiu do disco). Agora só o arquivo que NÃO EXISTE é mapa vazio; o que não se lê é erro, e fica como está. */
 function lerDePara(lojaKey) {
-  try { return JSON.parse(fs.readFileSync(arqDePara(lojaKey), 'utf8')) || {}; } catch (e) { return {}; }
+  let txt;
+  try { txt = fs.readFileSync(arqDePara(lojaKey), 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return {};
+    throw Object.assign(new Error('não consegui ler o vínculo das notas com os pedidos (' + String(e.message || e).slice(0, 120) + ')'), { naoLeu: true });
+  }
+  let j = null;
+  try { j = JSON.parse(txt); } catch (e) { /* fica null */ }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw Object.assign(new Error('o vínculo das notas com os pedidos (' + path.basename(arqDePara(lojaKey)) + ') está ilegível — ficou como estava, pra recuperação'), { naoLeu: true });
+  return j;
 }
 function gravarDePara(lojaKey, itens) {
   const novos = (itens || []).filter(it => it && it.chave && it.pedido_loja);
@@ -516,6 +528,7 @@ function gravarDePara(lojaKey, itens) {
     mapa[it.chave] = (antigo && antigo.pedido_loja === it.pedido_loja)
       ? antigo
       : { pedido_loja: it.pedido_loja, em: new Date().toISOString() };
+    if (it.tipo) mapa[it.chave].tipo = it.tipo;   /* 28/12 (Codex A248): 'saida' (venda) ou 'entrada' (devolução, retorno) */
   }
   /* Codex #17: disco cheio ou somente-leitura fazia o write falhar em silêncio e a
      resposta anunciava sucesso — quem chamou precisa saber que NADA foi gravado. */
@@ -573,7 +586,7 @@ function reconstruirDePara(lojaKey) {
         /* (28/12, A241) o de-para é só das notas desta empresa */
         if (esperado && daLojaOuNao([{ nome: e.entryName, dados, chave }], /-entrada-/.test(n) ? 'entrada' : 'saida', esperado).fora.length) { deFora++; continue; }
         const ped = nfPedidoLoja(dados);
-        if (ped) { comPedido++; itens.push({ chave, pedido_loja: ped }); } else semPedido++;
+        if (ped) { comPedido++; itens.push({ chave, pedido_loja: ped, tipo: /-entrada-/.test(n) ? 'entrada' : 'saida' }); } else semPedido++;
       }
     } catch (err) { zipsRuins++; /* Codex #17 r2: ZIP ilegível agora é CONTADO, não some em silêncio */ }
   }
@@ -592,13 +605,32 @@ function reconstruirDePara(lojaKey) {
            novos_no_mapa: add, total_no_mapa: Object.keys(lerDePara(lojaKey)).length };
 }
 
-function acharPorPedido(lojaKey, pedidoLoja) {
+/* 28/12/2026 (Codex A248 — "A consulta por pedido esconde a segunda nota vinculada"): o mesmo pedido pode ter a nota da venda E a da
+   devolução (ou duas vendas), e a consulta devolvia a primeira gravada, sem dizer qual era. Agora vêm TODAS, com o sentido. O vínculo gravado
+   antes disto não o tem: sai da lista das importadas, que é separada; não estando lá, é null ("não sei"). */
+function comSentido(lojaKey, pares) {
+  let imp = null;
+  if (pares.some(([, v]) => !v.tipo)) { try { imp = lerImportadas(lojaKey); } catch (e) { imp = null; } }
+  const saida = new Set(imp ? imp.saida : []), entrada = new Set(imp ? imp.entrada : []);
+  return pares.map(([chave, v]) => ({ chave, pedido_loja: v.pedido_loja, tipo: v.tipo || (saida.has(chave) ? 'saida' : entrada.has(chave) ? 'entrada' : null), em: v.em }));
+}
+function notasDoPedido(lojaKey, pedidoLoja) {
   const alvo = String(pedidoLoja || '').trim().toUpperCase();
-  const mapa = lerDePara(lojaKey);
-  for (const [chave, v] of Object.entries(mapa)) {
-    if (String(v.pedido_loja || '').toUpperCase() === alvo) return { chave, ...v };
-  }
-  return null;
+  if (!alvo) return [];
+  const ordem = { saida: 0, entrada: 2 }, posto = (t) => (t in ordem ? ordem[t] : 1);
+  return comSentido(lojaKey, Object.entries(lerDePara(lojaKey)).filter(([, v]) => v && String(v.pedido_loja || '').trim().toUpperCase() === alvo))
+    .sort((a, b) => posto(a.tipo) - posto(b.tipo) || String(a.em || '').localeCompare(String(b.em || '')));
+}
+/* A nota do pedido, só quando não há dúvida: a única venda; ou a única nota. Senão null (use notasDoPedido). */
+function acharPorPedido(lojaKey, pedidoLoja) {
+  const l = notasDoPedido(lojaKey, pedidoLoja), vendas = l.filter(n => n.tipo !== 'entrada');
+  return vendas.length === 1 ? vendas[0] : (l.length === 1 ? l[0] : null);
+}
+/* os vínculos da loja, os últimos primeiro, em páginas */
+function listarDePara(lojaKey, { pular = 0, limite = 200 } = {}) {
+  const todos = Object.entries(lerDePara(lojaKey)).filter(([, v]) => v).sort((a, b) => String(b[1].em || '').localeCompare(String(a[1].em || '')) || (a[0] < b[0] ? -1 : 1));
+  const p = Math.max(0, Math.floor(Number(pular)) || 0), n = Math.min(1000, Math.max(1, Math.floor(Number(limite)) || 200));
+  return { total: todos.length, registros: comSentido(lojaKey, todos.slice(p, p + n)), proximo: p + n < todos.length ? p + n : null };
 }
 
 // ── Dedup por chave já importada (arquivo por loja) ──
@@ -777,6 +809,7 @@ function alertaDaRodada(rod) {
   if (f.download && f.download.length) partes.push(f.download.length + ' download(s) falharam (' + String(f.download[0].motivo || '').slice(0, 80) + ')');
   if (f.ilegivel && f.ilegivel.length) partes.push(f.ilegivel.length + ' arquivo(s) ilegível(is)');
   if (f.publicar) partes.push(f.publicar);
+  if (f.depara) partes.push(f.depara);
   if (f.emitente) partes.push(f.emitente);
   return (rod.estado === 'falha' ? '🚨 A última busca de NF do Shopee Full FALHOU: ' : '⚠️ A última busca de NF do Shopee Full veio INCOMPLETA: ')
     + partes.join('; ') + '. Pode haver nota que não apareceu — rode a busca de novo (Ctrl+Alt+S).';
@@ -793,7 +826,7 @@ function gravarRodada(lojaKey, estado, faltantes) {
 }
 function estadoDaRodada(faltantes, baixouAlgo) {
   const f = faltantes;
-  const falta = (f.gerar.length + f.tarefas_erro.length + f.processando.length + f.download.length + f.ilegivel.length) > 0 || f.consulta > 0 || !!f.publicar || !!f.emitente;
+  const falta = (f.gerar.length + f.tarefas_erro.length + f.processando.length + f.download.length + f.ilegivel.length) > 0 || f.consulta > 0 || !!f.publicar || !!f.emitente || !!f.depara;
   if (!falta) return 'completa';
   return baixouAlgo ? 'parcial' : 'falha';
 }
@@ -860,7 +893,7 @@ async function rodada(loja, opts, avisoPrazo) {
   const docStatus = 1; // autorizadas
 
   /* o que faltou nesta rodada, por etapa (Codex A246) */
-  const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null, emitente: null };
+  const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null, emitente: null, depara: null };
   const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertasDaLoja(loja.key, rod) }; };
 
   dividirOGrande(loja, faltantes);   // (28/12, A244)
@@ -991,7 +1024,10 @@ async function rodada(loja, opts, avisoPrazo) {
     } catch (e) { faltantes.publicar = e.message; console.error(`[fbs-nf][${loja.key}] ${e.message}`); }
   }
 
-  const deparaAdd = gravarDePara(loja.key, sep.saida.concat(sep.entrada));
+  /* (28/12, A249) o vínculo que não gravou não derruba a rodada (o lote já está publicado): fica dito no estado, e a próxima busca tenta */
+  let deparaAdd = 0;
+  try { deparaAdd = gravarDePara(loja.key, sep.saida.map(i => Object.assign({ tipo: 'saida' }, i)).concat(sep.entrada.map(i => Object.assign({ tipo: 'entrada' }, i)))); }
+  catch (e) { faltantes.depara = 'o vínculo das notas com os pedidos não foi gravado: ' + e.message; console.error(`[fbs-nf][${loja.key}] ${faltantes.depara}`); }
   return {
     ok: true,
     ...fechar(true),
@@ -1139,7 +1175,7 @@ module.exports = {
   // funcao inexistente — e o painel quebraria em vez de avisar.
   avisoPrazoCnpj, conselhoDaRecusa,
   cnpjDaLoja, cnpjDaChave,
-  lerDePara, acharPorPedido, nfPedidoLoja, reconstruirDePara,
+  lerDePara, acharPorPedido, notasDoPedido, listarDePara, gravarDePara, nfPedidoLoja, reconstruirDePara,
   NF_DIR, rotina, estadoAtual, marcarImportadas, chavesDoZip, caminhoZip, limpar,
   confirmarLote, lerLote, lotesDe, ultimoLote, pendentesDoUltimoLote, LOTE_MAX_BYTES, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
   lerImportadas, nfEmitente, nfChave, ymdSP,

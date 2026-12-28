@@ -1590,17 +1590,19 @@ app.get('/:loja/resync-nfs', resolverLoja, async (req, res) => {
 /* 13/09 — CONSULTA DO VÍNCULO NF ↔ PEDIDO DA SHOPEE (Full). A nota do Full entra no
    Bling sem ligação com o pedido e, autorizada, não pode mais ser editada — o vínculo
    vive no nosso disco, lido do campo xPed do XML. Aceita os dois sentidos:
-     ?pedido=260913V6QR393P  → devolve a chave da NF
+     ?pedido=260913V6QR393P  → devolve as NFs do pedido (a da venda e a da devolução, com o sentido). `chave_nfe` é a da venda, e
+                               só vem quando não há dúvida de qual é; com mais de uma candidata, `ambiguo` (28/12, Codex A248)
      ?chave=3526...4594      → devolve o pedido da Shopee
-   Sem parâmetro, devolve o mapa inteiro da loja (últimos primeiro). */
+   Sem parâmetro, os vínculos da loja (últimos primeiro), 200 por vez: `proximo` diz o &pular= da página seguinte. */
+const sentidoDaNota = (t) => (t === 'saida' ? 'venda' : t === 'entrada' ? 'devolucao' : null);
 app.get('/:loja/nf-pedido', resolverLoja, async (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found');
   try {
     const pedido = String(req.query.pedido || '').trim();
     const chave = String(req.query.chave || '').trim();
     if (pedido) {
-      const r = fbsNf.acharPorPedido(req.loja.key, pedido);
-      return res.json(r ? { ok: true, pedido_loja: pedido, chave_nfe: r.chave, registrado_em: r.em }
+      const notas = fbsNf.notasDoPedido(req.loja.key, pedido), r = fbsNf.acharPorPedido(req.loja.key, pedido);
+      return res.json(notas.length ? { ok: true, pedido_loja: pedido, chave_nfe: r ? r.chave : null, registrado_em: r ? r.em : null, ambiguo: r ? undefined : true, notas: notas.map(n => ({ chave_nfe: n.chave, tipo: sentidoDaNota(n.tipo), registrado_em: n.em })) }
                         : { ok: false, pedido_loja: pedido, erro: 'sem NF registrada para esse pedido (a importação do Full ainda não passou por ele)' });
     }
     if (chave) {
@@ -1612,10 +1614,8 @@ app.get('/:loja/nf-pedido', resolverLoja, async (req, res) => {
     if (String(req.query.reconstruir || '') === '1') {
       return res.json(fbsNf.reconstruirDePara(req.loja.key));
     }
-    const mapa = fbsNf.lerDePara(req.loja.key);
-    const lista = Object.entries(mapa).map(([c, v]) => ({ chave_nfe: c, pedido_loja: v.pedido_loja, em: v.em }))
-      .sort((a, b) => String(b.em || '').localeCompare(String(a.em || ''))).slice(0, 200);
-    res.json({ ok: true, loja: req.loja.key, total: Object.keys(mapa).length, registros: lista });
+    const p = fbsNf.listarDePara(req.loja.key, { pular: req.query.pular, limite: req.query.limite });
+    res.json({ ok: true, loja: req.loja.key, total: p.total, proximo: p.proximo, registros: p.registros.map(n => ({ chave_nfe: n.chave, pedido_loja: n.pedido_loja, tipo: sentidoDaNota(n.tipo), em: n.em })) });
   } catch (e) { res.status(500).json({ erro: e.message }); }
 });
 
