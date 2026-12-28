@@ -235,8 +235,23 @@ function porEspera(lojaKey, lista) {
   return lista.slice().sort((a, b) => (agora.get(a.order_sn) || 0) - (agora.get(b.order_sn) || 0));
 }
 
+/* (Codex #61) os que ficaram pra trás e não estão nas listas (que só cobrem 7 dias): pergunta por eles, em vez de supor que foram resolvidos.
+   DEPOIS dos pedidos do dia e uma consulta por ciclo (o tempo do ciclo é dos que estão nas listas); os que esperam a resposta há mais tempo na frente */
+async function perguntarPelosDeFora(loja, resultado) {
+  const naLista = new Set(resultado.na_lista), pend = estado.ler(loja.key).pendentes || {};
+  const fora = Object.keys(pend).filter(sn => !naLista.has(sn)).sort((a, b) => String(pend[a].perguntado_em || '').localeCompare(String(pend[b].perguntado_em || '')));
+  const sit = fora.length && typeof shopee.situacaoDosPedidos === 'function' ? await shopee.situacaoDosPedidos(loja, fora) : new Map();
+  Object.defineProperty(resultado, 'fora_da_lista', { value: Object.fromEntries(sit), enumerable: false });
+}
+
 // Ciclo de UMA loja.
-async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = {}) {
+async function cicloLoja(loja, opts = {}) {
+  const resultado = await cicloDaLista(loja, opts);
+  if (!opts.dryRun) await perguntarPelosDeFora(loja, resultado);
+  return resultado;
+}
+
+async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = {}) {
   const acaba = Date.now() + orcamentoMs;
   const resultado = {
     loja: loja.key,
@@ -275,12 +290,6 @@ async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = 
   for (const p of readyToShip) if (!mapa.has(p.order_sn)) mapa.set(p.order_sn, p);
   const listaPedidos = porEspera(loja.key, Array.from(mapa.values()));
   Object.defineProperty(resultado, 'na_lista', { value: listaPedidos.map(p => p.order_sn), enumerable: false });   // (pro estado; fora da resposta)
-  /* (Codex #61) os que ficaram pra trás e não estão nas listas (que só cobrem 7 dias): pergunta por eles, em vez de supor que foram resolvidos */
-  if (!dryRun) {
-    const fora = Object.keys(estado.ler(loja.key).pendentes || {}).filter(sn => !mapa.has(sn));
-    const sit = fora.length && typeof shopee.situacaoDosPedidos === 'function' ? await shopee.situacaoDosPedidos(loja, fora) : new Map();
-    Object.defineProperty(resultado, 'fora_da_lista', { value: Object.fromEntries(sit), enumerable: false });
-  }
 
   if (listaPedidos.length === 0) {
     console.log(`[sync-engine][${loja.key}] ` + (resultado.erro_geral ? 'nada pra fazer com o que deu pra ler — uma lista falhou' : 'Nenhum pedido pendente (NF ou envio)'));

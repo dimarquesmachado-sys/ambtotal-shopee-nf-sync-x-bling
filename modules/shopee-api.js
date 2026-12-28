@@ -333,16 +333,28 @@ async function listarPedidosReadyToShip(loja, diasAtras = 7) {
   return listarPedidosPorStatus(loja, 'READY_TO_SHIP', diasAtras);
 }
 
+/* o volume já foi organizado? A Shopee marca `is_shipment_arranged`, ou o estado dele já passou da organização (coletado, entregue…) */
+const VOLUME_ORGANIZADO = new Set(['LOGISTICS_REQUEST_CREATED', 'LOGISTICS_PICKUP_DONE', 'LOGISTICS_PICKUP_RETRY', 'LOGISTICS_DELIVERY_DONE', 'LOGISTICS_DELIVERY_FAILED', 'LOGISTICS_LOST']);
+const volumeOrganizado = (p) => p.is_shipment_arranged === true || VOLUME_ORGANIZADO.has(p.fulfillment_status || p.logistics_status);
+
 /* 28/12/2026 (Codex #61): o pedido que o motor acompanha e saiu das listas foi mesmo resolvido? As listas só cobrem 7 dias de criação: não aparecer
-   nelas não quer dizer enviado. → Map(order_sn → 'aberto' | 'fechado' | 'nao_sei') */
-const PEDIDO_FECHADO = new Set(['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED', 'CANCELLED', 'IN_CANCEL', 'TO_RETURN']);
+   nelas não quer dizer enviado. Até LOTE_SITUACAO pedidos por vez (uma consulta) → Map(order_sn → 'aberto' | 'fechado' | 'nao_sei') */
+const LOTE_SITUACAO = 50;
+const ACABOU = new Set(['COMPLETED', 'CANCELLED', 'TO_RETURN']), ANDOU = new Set(['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE']);
+function situacaoDoPedido(p) {
+  const st = String((p && p.order_status) || '').toUpperCase();
+  if (!st) return 'nao_sei';
+  if (ACABOU.has(st)) return 'fechado';
+  if (!ANDOU.has(st)) return 'aberto';   // (IN_CANCEL também: o cancelamento pode ser negado)
+  /* com mais de um volume, o pedido "processado" ainda pode ter um por organizar (a mesma regra do checarProntidaoEnvio) */
+  const vol = Array.isArray(p.package_list) ? p.package_list.filter(Boolean) : [];
+  if (!vol.length) return 'nao_sei';
+  return vol.length === 1 || vol.every(volumeOrganizado) ? 'fechado' : 'aberto';
+}
 async function situacaoDosPedidos(loja, sns) {
-  const m = new Map(sns.map((s) => [s, 'nao_sei']));
-  for (let i = 0; i < sns.length; i += 50) {
-    try {
-      for (const p of await buscarDetalhesPedidos(loja, sns.slice(i, i + 50), 'order_status')) if (p && m.has(p.order_sn) && p.order_status) m.set(p.order_sn, PEDIDO_FECHADO.has(String(p.order_status).toUpperCase()) ? 'fechado' : 'aberto');
-    } catch (e) { console.warn(`[shopee-api][${loja.key}] situação dos pedidos acompanhados: ${String(e.message || e).slice(0, 160)}`); }
-  }
+  const lote = sns.slice(0, LOTE_SITUACAO), m = new Map(lote.map((s) => [s, 'nao_sei']));
+  try { for (const p of await buscarDetalhesPedidos(loja, lote, 'order_status,package_list')) if (p && m.has(p.order_sn)) m.set(p.order_sn, situacaoDoPedido(p)); }
+  catch (e) { console.warn(`[shopee-api][${loja.key}] situação dos pedidos acompanhados: ${String(e.message || e).slice(0, 160)}`); }
   return m;
 }
 
@@ -528,7 +540,7 @@ async function checarProntidaoEnvio(loja, orderSn) {
      o motor registra pra conferência no Seller Center, com quantos volumes e quantos já estão organizados. */
   const pacotes = Array.isArray(pedido.package_list) ? pedido.package_list.filter(Boolean) : [];
   if (pacotes.length > 1) {
-    const organizados = pacotes.filter(p => p.is_shipment_arranged === true || p.fulfillment_status === 'LOGISTICS_REQUEST_CREATED').length;
+    const organizados = pacotes.filter(volumeOrganizado).length;
     console.log(`[checarProntidao][${loja.key}] order=${orderSn} ${pacotes.length} volumes, ${organizados} organizado(s)`);
     if (organizados === pacotes.length) return { pronto: false, jaArranjado: true, status: 'todos_volumes_organizados', volumes: pacotes.length };
     return { pronto: false, jaArranjado: false, multiVolume: true, volumes: pacotes.length, organizados, status: 'multi_volume' };

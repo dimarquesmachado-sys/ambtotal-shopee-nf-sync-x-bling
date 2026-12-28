@@ -30,7 +30,7 @@ const arquivoDe = (lojaKey) => path.join(DATA_DIR, String(lojaKey), 'estado-cicl
 function ler(lojaKey) { try { const j = JSON.parse(fs.readFileSync(arquivoDe(lojaKey), 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; } catch (e) { return {}; } }
 
 /* `r` = o resultado do cicloLoja: { listas: { aguardando_nf, prontos } (null = lida; texto = o erro), na_lista: [order_sn], detalhes, adiados… };
-   fora_da_lista: { <order_sn acompanhado que não está nela>: 'aberto' | 'fechado' | 'nao_sei' } }; ou { erro_geral } quando o ciclo quebrou antes de ter lista */
+   fora_da_lista: { <order_sn acompanhado que não está nela, dos que deu pra perguntar neste ciclo>: 'aberto' | 'fechado' | 'nao_sei' } }; ou { erro_geral } quando o ciclo quebrou antes de ter lista */
 function anotar(lojaKey, r) {
   const antes = ler(lojaKey), agora = new Date().toISOString();
   const quebrou = r.listas ? null : QUEBROU + String(r.erro_geral || 'sem dizer por quê').slice(0, 240);
@@ -46,7 +46,10 @@ function anotar(lojaKey, r) {
   const tratados = new Set((r.detalhes || []).map((d) => d && d.order_sn));
   for (const sn of naLista) if (!tratados.has(sn) && !pend[sn]) pend[sn] = { desde: agora, status: 'adiado', desde_status: agora, visto_em: agora };
   /* saiu das listas: só sai daqui quando a Shopee DIZ que o pedido andou (enviado, cancelado…). Com mais de 7 dias ele some das listas e continua parado */
-  for (const sn of Object.keys(pend)) if (!naLista.has(sn) && !tratados.has(sn) && (r.fora_da_lista || {})[sn] === 'fechado') delete pend[sn];
+  for (const [sn, st] of Object.entries(r.fora_da_lista || {})) {
+    if (!pend[sn] || naLista.has(sn) || tratados.has(sn)) continue;
+    if (st === 'fechado') delete pend[sn]; else pend[sn] = Object.assign({}, pend[sn], { perguntado_em: agora });   // (é a vez dos outros no próximo ciclo)
+  }
   const completo = leuTudo && !r.erro_geral && !r.adiados;
   const est = {
     ultimo: { em: agora, listas, detectados: r.detectados || 0, sucessos: r.sucessos || 0, erros: r.erros || 0, adiados: r.adiados || 0, motivo_adiados: r.motivo_adiados || undefined },

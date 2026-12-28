@@ -19,15 +19,15 @@ const consulta = () => { const f = []; const q = { select: () => q, eq: (c, v) =
 require.cache[require.resolve('@supabase/supabase-js')] = { id: 'sb', filename: 'sb', loaded: true, exports: { createClient: () => ({ from: () => ({ insert: async (l) => { if (bancoFalha) return { error: { message: 'fora' } }; banco.push(l); return { error: null }; }, select: () => consulta() }) }) } };
 const MOD = (n) => require.resolve(path.join(__dirname, '..', 'modules', n));
 /* a Shopee e o Bling falsos */
-const M = {}; const zerar = (o) => Object.assign(M, { nf: [], prontos: [], erroNf: null, erroProntos: null, status: {}, situacao: {}, metade: null, ship: [] }, o || {});
+const M = {}; const zerar = (o) => Object.assign(M, { nf: [], prontos: [], erroNf: null, erroProntos: null, status: {}, situacao: {}, metade: null, ship: [], perguntou: null, lote: 50, ordem: [] }, o || {});
 const lista = (l, erro) => async (loja) => { const e = M[erro]; if (e && (!M.soEm || M.soEm === loja.key)) throw new Error(e); return Object.assign((M[l][loja.key] || (Array.isArray(M[l]) ? M[l] : [])).map((order_sn) => ({ order_sn })), M.metade === l && loja.key === 'amb' ? { truncado: [{ motivo: 'tem mais sem cursor' }] } : {}); };
 require.cache[MOD('shopee-api.js')] = { id: 'sh', filename: MOD('shopee-api.js'), loaded: true, exports: {
   listarPedidosPendentesNf: lista('nf', 'erroNf'), listarPedidosReadyToShip: lista('prontos', 'erroProntos'),
-  situacaoDosPedidos: async (l, sns) => { M.perguntou = sns.slice().sort(); return new Map(sns.map((s) => [s, M.situacao[s] || 'fechado'])); },
+  situacaoDosPedidos: async (l, sns) => { M.perguntou = sns.slice().sort(); M.ordem.push('pergunta'); M.fila = sns.slice(); return new Map(sns.slice(0, M.lote).map((s) => [s, M.situacao[s] || 'fechado'])); },
   logisticaDosPedidos: async () => new Map(), ehPedidoFull: async (l, sn) => (M.status[sn] === 'full' ? { full: true, motivo: 'x' } : { full: false }),
   notaDoPedido: async (l, sn) => (M.status[sn] === 'outra_nota' ? { access_key: '9'.repeat(44), number: '9', series_number: '1' } : null),
   uploadInvoice: async (l, sn) => { if (M.status[sn] === 'outra_nota') throw Object.assign(new Error('x'), { recusa: { error: 'order.invoice_error', message: 'The invoice has already been uploaded' } }); if (M.status[sn] === 'quebra') throw new Error('instável'); },
-  checarProntidaoEnvio: async (l, sn) => (M.status[sn] === 'volumes' ? { multiVolume: true, volumes: 2, organizados: 0 } : { pronto: true }), shipOrder: async (l, sn) => { M.ship.push(l.key + ':' + sn); } } };
+  checarProntidaoEnvio: async (l, sn) => (M.status[sn] === 'volumes' ? { multiVolume: true, volumes: 2, organizados: 0 } : { pronto: true }), shipOrder: async (l, sn) => { M.ship.push(l.key + ':' + sn); M.ordem.push(sn); } } };
 const CH = '1'.repeat(44);
 require.cache[MOD('bling-api.js')] = { id: 'bl', filename: MOD('bling-api.js'), loaded: true, exports: { criarBuscaPorJanela: () => async () => null, buscarPedidoPorNumeroLoja: async (l, sn) => (M.status[sn] === 'sem_pedido' ? null : { id: 1 }), buscarNfPorPedido: async () => 2, baixarXmlAutorizado: async () => ({ xmlConteudo: '<x/>', chave: CH, numero: '1', serie: '1' }) } };
 const esperaReal = global.setTimeout; global.setTimeout = (fn, ms, ...a) => esperaReal(fn, ms >= 100 ? 0 : ms, ...a);
@@ -79,6 +79,12 @@ const avisos = (o) => E.resumo(amb, o).alertas.map((a) => a.tipo);
   { const completo = E.resumo(amb).ultimo_completo; recua(1000); r = await ciclo({ nf: { amb: ['P1', 'P6'] }, metade: 'nf', status: jeitos, situacao: { P2: 'aberto', P5: 'aberto' } }); s = E.resumo(amb);
     assert.deepStrictEqual([r.amb.sucessos, r.amb.erros, s.ultimo_ciclo.listas.aguardando_nf, s.ultimo_completo < completo, s.pendentes.total], [1, 1, 'a lista veio incompleta (tem mais sem cursor)', true, 3], JSON.stringify(r.amb)); }
   await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.deepStrictEqual(E.resumo(amb).pendentes.lista.map((p) => p.order_sn), ['P1'], 'saiu das listas (enviado à mão, cancelado): sai daqui'); assert.deepStrictEqual(M.perguntou, ['P2', 'P5'], 'e só pergunta pelos que não estão nelas');
+  /* (Codex #61) os de fora: depois dos pedidos do dia, um lote por ciclo, e o próximo ciclo pergunta pelos outros */
+  await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); E.anotar('amb', { listas: { aguardando_nf: null, prontos: null }, na_lista: ['V1', 'V2', 'V3'], detalhes: [] });
+  await ciclo({ nf: { amb: ['P1', 'P6'] }, status: jeitos, lote: 1, situacao: { V1: 'aberto', V2: 'nao_sei', V3: 'aberto' } }); assert.deepStrictEqual([M.ordem, M.fila], [['P6', 'pergunta'], ['V1', 'V2', 'V3']], 'o pedido do dia vai na frente');
+  const seg = { nf: { amb: ['P1'] }, status: jeitos, lote: 1, situacao: { V1: 'aberto', V2: 'nao_sei', V3: 'aberto' } };
+  recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V2'); recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V3'); recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V1', 'e volta pro primeiro');
+  assert.strictEqual(E.resumo(amb).pendentes.total, 4, 'quem não foi perguntado continua'); await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.strictEqual(E.resumo(amb).pendentes.total, 1);
   /* mudou de motivo: a conta do aviso recomeça, a idade não */
   await ciclo({ nf: { amb: ['P1'] }, status: { P1: 'volumes' } }); s = E.resumo(amb); assert.deepStrictEqual([s.alertas, s.pendentes.mais_antigo.horas > 48, s.pendentes.mais_antigo.status], [[], true, 'multi_volume_conferir']);
   /* o tempo do ciclo não dá pra todos */
