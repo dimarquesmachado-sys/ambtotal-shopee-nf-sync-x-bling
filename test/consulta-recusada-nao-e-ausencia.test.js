@@ -96,7 +96,7 @@ const chamarPedido = (osn) => shopee.shopeeApiCall(loja, DET, 'GET', null, 'orde
   ok(/mais de 600/.test(idx.incompleto.join('|')), '⚠️ A267 indice: o teto de paginas com "tem mais" = incompleto');
 
   idx = await montar({ [LISTA]: soUmaVez(['P1', 'P2']), [DET]: [200, J({ error: 'error_server', message: 'inner error' })], [TRK]: rastreio });
-  ok(/o detalhe de 2 pedido\(s\): error_server/.test(idx.incompleto.join('|')) && idx.comTracking === 0, '⚠️ A267 indice: o DETALHE recusado = incompleto (sem ele ninguem sabe quem teve remessa)');
+  ok(/o detalhe de 2 pedido\(s\): error_server/.test(idx.incompleto.join('|')) && idx.semDetalhe === 2 && idx.nuncaPostaram === 0 && idx.comTracking === 2, '⚠️ A267 indice: o DETALHE recusado = incompleto — e os sem detalhe vao pro rastreio mesmo assim, sem contar como "nunca postou" (28/12, A268)');
   idx = await montar({ [LISTA]: soUmaVez(['P1']), [DET]: [200, J({ error: '', response: {} })], [TRK]: rastreio });
   ok(/o detalhe de 1 pedido\(s\): resposta sem a lista/.test(idx.incompleto.join('|')), '  o detalhe sem a lista = incompleto');
 
