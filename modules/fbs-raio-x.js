@@ -87,7 +87,10 @@ async function conferirNoBling(loja, chave, blingFetchFn, BLING_BASE) {
     try { corpo = await r.json(); } catch (e) {
       return { verificada: false, erro: 'corpo não-JSON do Bling (lista)' };
     }
-    const arr = (corpo && Array.isArray(corpo.data)) ? corpo.data : [];
+    // 28/12/2026 (Codex A247): "não está no Bling" só com a LISTA na mão, e vazia. O corpo sem `data` (ou com outra coisa no lugar)
+    // virava lista vazia, e o raio-x afirmava HA_NOTAS_REALMENTE_FORA_DO_BLING sem ter lido nada
+    if (!corpo || !Array.isArray(corpo.data)) return { verificada: false, erro: 'resposta do Bling sem a lista de notas' };
+    const arr = corpo.data;
     if (!arr.length) return { verificada: true, esta_no_bling: false };
 
     // confirma pelo DETALHE — no máximo 3 candidatos (o filtro por chave deveria devolver 1)

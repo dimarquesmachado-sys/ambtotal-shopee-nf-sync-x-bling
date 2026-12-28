@@ -148,7 +148,7 @@ app.get('/:loja/fbs/pendentes', resolverLoja, (req, res) => {
   // 📌 E esse e o uso mais comum: o cron ja deixou o ZIP pronto, o dono
   // so abre e baixa. O aviso tem que estar AQUI.
   const rodada = fbsNf.lerRodada(req.loja.key);
-  res.json({ ok: true, loja: req.loja.key, aviso_prazo: fbsNf.avisoPrazoCnpj(req.loja), rodada, alerta: fbsNf.alertaDaRodada(rodada), arquivos: meus, importadas: { saida: imp.saida.length, entrada: imp.entrada.length, quando: imp.quando } });
+  res.json({ ok: true, loja: req.loja.key, aviso_prazo: fbsNf.avisoPrazoCnpj(req.loja), rodada, alerta: fbsNf.alertasDaLoja(req.loja.key, rodada), arquivos: meus, importadas: { saida: imp.saida.length, entrada: imp.entrada.length, quando: imp.quando } });
 });
 
 // Baixa o conteúdo de um ZIP salvo (a extensão pega este binário e sobe no Bling).

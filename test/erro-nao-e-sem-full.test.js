@@ -30,20 +30,24 @@ const src = fs.readFileSync(
      'o codigo separa "houve erro" de "nao houve"');
   ok(/erro_api: houveErro \? errosGerar\[0\]/.test(src),
      '  e expoe o erro da API num campo proprio');
-  ok(/ISTO NAO E "empresa sem Full"/.test(src),
-     '⚠️ e a mensagem de erro DIZ que nao e "sem Full"');
-  ok(/NAO declare/.test(src),
-     '  desaconselhando explicitamente o `_FBS=0`');
+  ok(/errosGerar\[0\]\.slice\(0, 200\) \+ conselhoDaRecusa\(loja\)/.test(src),
+     '  e a mensagem leva o conselho certo pra data (conselhoDaRecusa)');
 }
 
-// ── ⚠️ e reconhece o caso do CNPJ ligado ────────────────────────────
+// ── ⚠️ o conselho, na função DE PRODUÇÃO e na data (28/12/2026, Codex A245) ──
+// Este teste EXIGIA a frase "DESLIGUE a env" sem olhar a data — e de 30/10 em diante ela mandava tirar um campo obrigatório.
 {
-  ok(/const cnpjLigado = String\(process\.env\.FBS_ENVIAR_CNPJ \|\| ''\) === '1';/.test(src),
-     'detecta que o envio de CNPJ esta ligado');
-  ok(/DESLIGUE a env e a busca volta/.test(src),
-     '⚠️ e diz o que fazer (era o caso real do dono)');
-  ok(/30\/10\/2026/.test(src),
-     '  com a data a partir da qual a Shopee aceita');
+  process.env.FBS_CNPJ_AMB = '12345678000199';
+  const { conselhoDaRecusa } = require('../modules/fbs-nf');
+  const loja = { key: 'amb', prefixo: 'AMB_SYNC', fbs: 'sim' };
+  const em = (iso, ligado) => { const real = Date.now; Date.now = () => Date.parse(iso); if (ligado) process.env.FBS_ENVIAR_CNPJ = '1'; else delete process.env.FBS_ENVIAR_CNPJ; try { return conselhoDaRecusa(loja); } finally { Date.now = real; } };
+  ok(/DESLIGUE a env e a busca volta/.test(em('2026-09-16T12:00:00-03:00', true)) && /30\/10\/2026/.test(em('2026-09-16T12:00:00-03:00', true)),
+     '⚠️ setembro, CNPJ ligado: aponta a env, com a data (o caso real de 16/09)');
+  ok(/ISTO NAO E "empresa sem Full"/.test(em('2026-09-16T12:00:00-03:00', false)) && /NAO declare AMB_SYNC_FBS=0/.test(em('2026-09-16T12:00:00-03:00', false)),
+     '  outro erro: avisa que nao e ausencia de Full, e desaconselha o `_FBS=0`');
+  ok(!/DESLIGUE/i.test(em('2026-12-28T12:00:00-03:00', true)) && /NAO declare AMB_SYNC_FBS=0/.test(em('2026-12-28T12:00:00-03:00', true)),
+     '⚠️ A245: dezembro, CNPJ ligado: NUNCA manda desligar o campo obrigatorio');
+  delete process.env.FBS_ENVIAR_CNPJ; delete process.env.FBS_CNPJ_AMB;
 }
 
 // ── ⚠️ e NÃO muda a semântica de `sem_documento` ────────────────────
@@ -59,24 +63,6 @@ const src = fs.readFileSync(
      '⚠️ `sem_documento` continua `true` (contrato preservado)');
   ok(!/sem_documento: !houveErro/.test(src),
      '  e NAO virou condicional');
-}
-
-// ── as três mensagens, exercitadas ──────────────────────────────────
-{
-  const montar = (erros, cnpjLigado) => {
-    const houveErro = erros.length > 0;
-    return !houveErro
-      ? 'nenhuma nota de Full no periodo'
-      : ('a Shopee RECUSOU: ' + erros[0]
-        + (cnpjLigado ? ' — FBS_ENVIAR_CNPJ esta LIGADO' : ' — ISTO NAO E "empresa sem Full"'));
-  };
-
-  ok(!/RECUSOU/.test(montar([], false)),
-     'sem erro: mensagem calma, sem alarme');
-  ok(/FBS_ENVIAR_CNPJ esta LIGADO/.test(montar(['ERROR_SP_SERVICE_UNEXPECTED_V2'], true)),
-     '⚠️ CNPJ ligado: aponta a env (o caso real de 16/09)');
-  ok(/NAO E "empresa sem Full"/.test(montar(['HTTP 500'], false)),
-     '  outro erro: avisa que nao e ausencia de Full');
 }
 
 console.log('');

@@ -3,6 +3,13 @@
 Aviso recebido por e-mail em 16/09/2026. Abaixo, o que **nos** afeta — conferido no código,
 não suposto.
 
+> **28/12/2026 — a mudança já vale.** `FBS_ENVIAR_CNPJ=1` fica **ligado**: o CNPJ é obrigatório desde 30/10. Erro na busca não é motivo
+> pra desligar (a mensagem do sistema mandava, até a ficha A245 da auditoria do Codex). O que está abaixo é o preparo de setembro.
+>
+> **Nota de outra empresa no pacote** (A241): a que não é da loja fica fora do lote, do de-para e do CNPJ aprendido, e aparece em
+> `outro_emitente`, com o motivo. Saída: o emitente tem que ser a empresa (mesma raiz de CNPJ). Entrada: o emissor pode ser de fora,
+> mas o destinatário tem que ser a empresa.
+
 ## ⏰ O que quebra se ninguém fizer nada
 
 **O CNPJ passa a ser obrigatório** no `generate_fbs_invoices`, um por requisição, e precisa
