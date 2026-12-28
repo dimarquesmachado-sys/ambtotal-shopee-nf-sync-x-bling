@@ -60,6 +60,100 @@ function falhaDaChegada({ listErro, achado, returnSn, detErro, detalhe }) {
   return null;
 }
 
+/* ═══ QUAL DEVOLUCAO (28/12/2026 — auditoria do Codex, ficha A272: "O detalhe ignora a devolução escolhida quando a venda tem
+   mais de uma"). A rota pegava a PRIMEIRA da lista com o numero da venda, mesmo com `?return_sn=` na consulta — e a ordem da lista
+   decidia qual. Agora:
+     · a devolucao pedida manda; ela tem que ser DESTA venda (a que nao esta na lista — antiga, ou a lista falhou — e conferida
+       depois pelo detalhe: donaDoDetalhe);
+     · sem escolha, uma so: e ela. Varias: a cancelada nao concorre (o comprador desistiu, nada volta) — sobrando uma, e ela, e as
+       outras vao ditas; sobrando mais, a resposta e "ambigua", com a lista delas, e nenhuma e escolhida pela ordem.
+   -> { tipo: 'uma', achado, returnSn, outras } | { tipo: 'ambigua', opcoes } | { tipo: 'outra_venda', order_sn } | { tipo: 'nenhuma' } */
+const limpo = (v) => String(v == null ? '' : v).trim().toUpperCase();
+const snDaDevolucao = (d) => (d && (d.return_sn || d.returnSn)) || null;
+const snDaVenda = (d) => (d && (d.order_sn || d.orderSn)) || null;
+const emIso = (s) => (Number(s) > 1e9 ? new Date(Number(s) * 1000).toISOString() : null);
+const resumoDaDevolucao = (d) => ({ return_sn: snDaDevolucao(d), status: d.status || d.return_status || null, aberto_em: emIso(d.create_time), atualizado_em: emIso(d.update_time) });
+function escolherDevolucao(lista, orderSn, pedida) {
+  const vistas = new Set(), daVenda = [];
+  for (const d of Array.isArray(lista) ? lista : []) {   // (as fatias da busca podem trazer a mesma devolucao duas vezes)
+    const sn = limpo(snDaDevolucao(d));
+    if (!sn || limpo(snDaVenda(d)) !== limpo(orderSn) || vistas.has(sn)) continue;
+    vistas.add(sn); daVenda.push(d);
+  }
+  const alvo = limpo(pedida);
+  if (alvo) {
+    const achado = daVenda.find((d) => limpo(snDaDevolucao(d)) === alvo);
+    if (achado) return { tipo: 'uma', achado, returnSn: String(snDaDevolucao(achado)), outras: daVenda.filter((d) => d !== achado).map(resumoDaDevolucao) };
+    const deOutra = (Array.isArray(lista) ? lista : []).find((d) => limpo(snDaDevolucao(d)) === alvo && snDaVenda(d));
+    if (deOutra) return { tipo: 'outra_venda', order_sn: String(snDaVenda(deOutra)) };
+    return { tipo: 'uma', achado: null, returnSn: String(pedida).trim(), outras: daVenda.map(resumoDaDevolucao) };
+  }
+  if (!daVenda.length) return { tipo: 'nenhuma' };
+  const vivas = daVenda.length > 1 ? daVenda.filter((d) => !/CANCEL/i.test(String(d.status || d.return_status || ''))) : daVenda;
+  if (vivas.length === 1) return { tipo: 'uma', achado: vivas[0], returnSn: String(snDaDevolucao(vivas[0])), outras: daVenda.filter((d) => d !== vivas[0]).map(resumoDaDevolucao) };
+  return { tipo: 'ambigua', opcoes: daVenda.map(resumoDaDevolucao).sort((a, b) => (String(a.return_sn) < String(b.return_sn) ? -1 : 1)) };
+}
+/* o detalhe que veio e o DESTA devolucao e DESTA venda? null = sim; senao { erro, outraVenda } (o campo que nao veio nao prova nada:
+   a devolucao que a lista ja ligou a venda passa; a que so veio na consulta precisa do numero da venda no detalhe) */
+function donaDoDetalhe(detalhe, returnSn, orderSn, daLista) {
+  const rs = limpo(snDaDevolucao(detalhe)), os = limpo(snDaVenda(detalhe));
+  if (rs && rs !== limpo(returnSn)) return { erro: 'a Shopee devolveu o detalhe de outra devolucao (' + rs + ')', outraVenda: false };
+  if (os && os !== limpo(orderSn)) return { erro: 'essa devolucao e de outra venda (' + os + ')', outraVenda: true };
+  if (!os && !daLista) return { erro: 'nao deu pra confirmar que essa devolucao e desta venda (o detalhe veio sem o numero do pedido)', outraVenda: false };
+  return null;
+}
+
+/* ═══ A HORA DA CHEGADA (28/12/2026 — ficha A273: "Falha de entrega pode virar a data física de chegada ao estoque"). A busca aceitava
+   qualquer texto com "deliver", "arrived", "entregue"… — inclusive "delivery failed", "out for delivery", a chegada no centro de
+   distribuicao e a ENTREGA AO COMPRADOR — e parava na primeira consulta que respondesse. Agora so vale o evento TERMINAL da volta:
+     · com o estado no evento, ele decide: DELIVERY_DONE, DELIVERED ou RETURNED (e nenhum outro) — e o texto nao pode dizer que falhou, que ainda vai, nem outro
+       lugar (centro de distribuicao, transportadora, comprador);
+     · sem o estado, so o texto que diz que a volta terminou com o VENDEDOR ("devolvido ao vendedor", "returned to seller"…) — no
+       rastreio desta devolucao, tambem o "entregue" simples (ali o destino e a loja);
+     · o rastreio pelo numero do PEDIDO tambem conta a ida (a entrega ao comprador): dele so vale o que aconteceu DEPOIS de a
+       devolucao ser aberta, e so se a venda tem uma devolucao so (com duas, nao da pra saber de qual e). `ligada` = o rastreio e desta
+       devolucao (a consulta foi pelo return_sn).
+   Sem evento assim, a data fica vazia: "chegou, sem a hora exata" e melhor que a hora errada. -> segundos | null */
+const TERMINOU = /^(LOGISTICS_)?(DELIVERY_DONE|DELIVERED|RETURNED)$/i;
+const FALHOU = /fail|falh|unsuccess|insucess|attempt|tentativa|unable|\bn[aã]o\b|\bnot\b|\blost\b|extravi/i;
+const VOLTOU_PRO_VENDEDOR = /(returned|delivered)( back)? to( the)? (seller|sender|merchant|shipper)|received by( the)? (seller|sender|merchant)|(devolvid[oa]|entregue|retornad[oa]) (ao|para o|pro) (vendedor|remetente|lojista)|recebid[oa] pel[oa] (vendedor|remetente|loja)/i;
+const AINDA_VAI = /out for|saiu para|em rota|will be|to be |ser[aá] |previs|expected|aguard|pending|on (the|its) way|a caminho/i;
+// (no meio do caminho, ou com o comprador: nao e a chegada aqui)
+const OUTRO_LUGAR = /sorting|distribution|distribui|\bhub\b|facility|unidade de tratamento|transportadora|carrier|courier|ag[eê]ncia|ponto de coleta|drop.?off|comprador|cliente|buyer|customer/i;
+const ENTREGUE = /\b(delivered|entregue)\b/i;
+const textoDoEvento = (o) => [o.description, o.tracking_description, o.message, typeof o.tracking_info === 'string' ? o.tracking_info : ''].filter(Boolean).map(String).join(' ');
+const estadoDoEvento = (o) => String(o.logistics_status || o.reverse_logistics_status || o.status || '').trim();
+function eventoTerminal(o, ligada) {
+  const estado = estadoDoEvento(o), texto = textoDoEvento(o);
+  if (FALHOU.test(texto) || AINDA_VAI.test(texto) || OUTRO_LUGAR.test(texto)) return false;
+  if (estado) return TERMINOU.test(estado);
+  return VOLTOU_PRO_VENDEDOR.test(texto) || (ligada && ENTREGUE.test(texto));
+}
+function horaDaChegada(resposta, { ligada, returnSn, abertaEm, agora }) {
+  if (!resposta || typeof resposta !== 'object') return null;
+  const rs = limpo(snDaDevolucao(resposta));
+  if (ligada && rs && rs !== limpo(returnSn)) return null;   // (o rastreio de outra devolucao)
+  const teto = (agora || Date.now()) / 1000 + 86400, desde = Number(abertaEm) > 1e9 ? Number(abertaEm) : null;
+  let melhor = null;
+  const vale = (t, o) => {
+    const n = Number(t);
+    if (!(n > 1e9 && n < teto)) return;
+    if (desde ? n < desde : (!ligada && !VOLTOU_PRO_VENDEDOR.test(textoDoEvento(o)))) return;   // (sem a abertura da devolucao, o "entregue" do pedido pode ser a ida)
+    if (!melhor || n > melhor) melhor = n;
+  };
+  if (ligada && TERMINOU.test(String(resposta.reverse_logistics_status || '')) && resposta.reverse_logistics_update_time) vale(resposta.reverse_logistics_update_time, {});
+  (function varre(o, prof) {
+    if (!o || prof > 7 || typeof o !== 'object') return;
+    if (Array.isArray(o)) { o.forEach((x) => varre(x, prof + 1)); return; }
+    const t = o.update_time || o.timestamp || o.ctime || o.time || o.status_update_time || null;
+    if (t && eventoTerminal(o, ligada)) vale(t, o);
+    for (const k of Object.keys(o)) if (o[k] && typeof o[k] === 'object') varre(o[k], prof + 1);
+  })(resposta, 0);
+  return melhor;
+}
+/* a devolucao chegou? o estado TERMINAL da volta, inteiro (antes: qualquer estado com "RECEIVED" ou "WAREHOUSE" no meio) */
+function estadoDizQueChegou(estado) { return TERMINOU.test(String(estado || '').trim()) || /^(LOGISTICS_)?(RECEIVED|ARRIVED_AT_WAREHOUSE)$/i.test(String(estado || '').trim()); }
+
 // =============================================================================
 // O INDICE rastreio -> pedido cancelado (veio do server.js, igual — com as marcas de "incompleto" do A267).
 // Construcao pesada (lista + detail + get_tracking_number) roda em
@@ -173,4 +267,4 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
   return idx;
 }
 
-module.exports = { construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee };
+module.exports = { construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee, escolherDevolucao, donaDoDetalhe, horaDaChegada, estadoDizQueChegou };

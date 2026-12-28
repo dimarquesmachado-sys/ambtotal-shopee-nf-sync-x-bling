@@ -1751,9 +1751,15 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
     }
 
     // 2) achar o return desse pedido na lista (por order_sn)
-    const achado = (lista || []).find(r => String(r.order_sn || r.orderSn || '') === orderSn) || null;
-    const returnSn = achado && (achado.return_sn || achado.returnSn || achado.return_sn_list) || String(req.query.return_sn || '').trim() || null;
-    passos.push({ passo: 'match_pedido', achou_na_lista: !!achado, return_sn: returnSn });
+    //    28/12/2026 (Codex A272): a devolucao PEDIDA (?return_sn=) manda, e tem que ser desta venda; com varias e nenhuma pedida,
+    //    a resposta e "ambigua" com a lista delas — a ordem da Shopee nao escolhe mais (modules/shopee-consulta-devolucao.js)
+    const qual = _consDev.escolherDevolucao(lista, orderSn, req.query.return_sn);
+    const deOutraVenda = (de) => res.status(409).json({ ok: false, erro: 'essa devolucao e de outra venda' + (de ? ' (' + de + ')' : ''), outra_venda: true, loja: req.loja.key, order_sn: orderSn, return_sn: String(req.query.return_sn || '').trim() || null, passos });
+    if (qual.tipo === 'outra_venda') return deOutraVenda(qual.order_sn);
+    if (qual.tipo === 'ambigua') return res.status(409).json({ ok: false, ambigua: true, erro: 'a venda tem ' + qual.opcoes.length + ' devolucoes — diga qual (return_sn)', loja: req.loja.key, order_sn: orderSn, return_sn: null, devolucoes: qual.opcoes, passos });
+    const achado = qual.achado || null;
+    const returnSn = qual.returnSn || null;
+    passos.push({ passo: 'match_pedido', achou_na_lista: !!achado, return_sn: returnSn, outras: (qual.outras || []).length });
 
     // 3) DETALHE da devolucao — get_return_detail (traz status e datas)
     let detalhe = null, detErro = null, detCru = null;
@@ -1772,6 +1778,9 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
     // resposta da Shopee nao da pra afirmar nem que chegou nem que nao chegou: indisponivel, com a etapa.
     const falhaCh = _consDev.falhaDaChegada({ listErro, achado, returnSn, detErro, detalhe });
     if (falhaCh) return res.status(502).json({ ok: false, indisponivel: true, etapa: falhaCh.etapa, erro: falhaCh.erro, loja: req.loja.key, order_sn: orderSn, return_sn: returnSn, passos });
+    const dono = returnSn ? _consDev.donaDoDetalhe(detalhe, returnSn, orderSn, !!achado) : null;   // (A272)
+    if (dono && dono.outraVenda) return deOutraVenda(detalhe.order_sn);
+    if (dono) return res.status(502).json({ ok: false, indisponivel: true, etapa: 'get_return_detail', erro: 'Shopee get_return_detail: ' + dono.erro, loja: req.loja.key, order_sn: orderSn, return_sn: returnSn, passos });
     // a lista foi lida inteira e o pedido nao tem devolucao na janela: ausencia CONFERIDA (nao e "em transito")
     if (!achado && !returnSn) return res.json({ ok: true, encontrado: false, loja: req.loja.key, order_sn: orderSn, return_sn: null, chegou_no_estoque: false, chegou_em: null,
       dica: 'nenhuma devolucao deste pedido nos ultimos ' + dias + ' dias', passos });
@@ -1781,45 +1790,33 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
     const fonte = detalhe || achado || {};
     const status = fonte.status || fonte.return_status || null;
     const revStatus = fonte.reverse_logistics_status || fonte.logistics_status || null;
-    const chegouNoEstoque = /DELIVERY_DONE|RECEIVED|WAREHOUSE/i.test(String(revStatus || '')) ||
+    const chegouNoEstoque = _consDev.estadoDizQueChegou(revStatus) ||   // (A273: o estado inteiro, nao um pedaco dele)
                             fonte.is_arrived_at_warehouse === 1;
 
-    // 5) DATA FISICA da chegada — mora no rastreio reverso. O get_return_detail
-    //    NAO traz o timestamp exato (traz create/update/due). Buscamos o tracking
-    //    reverso oficial. Como o nome do endpoint varia, tentamos os candidatos e,
-    //    com &diag=1, devolvemos o cru pra confirmar o campo certo.
-    let chegouEm = null, trkCru = null, trkPasso = null;
+    // 5) DATA FISICA da chegada — mora no rastreio reverso. O get_return_detail NAO traz o horario exato (traz create/update/due).
+    //    28/12/2026 (Codex A273): so o evento TERMINAL da volta vale (falha, "saiu pra entrega", centro de distribuicao e a entrega ao
+    //    comprador, nao), e a busca segue ate achar um — antes parava na 1a consulta que respondesse. A ordem: primeiro o rastreio DESTA
+    //    devolucao (pelo return_sn; o nome do endpoint varia: o que nao existir responde erro e a busca segue), depois o do pedido
+    //    (get_tracking_info existe e exige order_sn) — este so com UMA devolucao na venda: com duas nao da pra saber de qual e o evento.
+    //    Com &diag=1 devolvemos o cru, pra conferir os campos de verdade.
+    let chegouEm = null;
     if (returnSn && (chegouNoEstoque || req.query.forcar_tracking)) {
-      // /api/v2/logistics/get_tracking_info EXISTE (os *returns/* dao error_not_found)
-      // e exige order_sn (nao return_sn). Tentamos com order_sn; o get_tracking_info
-      // devolve o tracking da LOGISTICA REVERSA quando o pedido esta em devolucao.
+      const daDevolucao = `return_sn=${encodeURIComponent(returnSn)}`, doPedido = `order_sn=${encodeURIComponent(orderSn)}`;
       const candidatos = [
-        { ep: '/api/v2/logistics/get_tracking_info', q: `order_sn=${encodeURIComponent(orderSn)}` },
-        { ep: '/api/v2/logistics/get_tracking_info', q: `order_sn=${encodeURIComponent(orderSn)}&package_number=` },
-        { ep: '/api/v2/returns/get_return_tracking_info', q: `return_sn=${encodeURIComponent(returnSn)}` }
+        { ep: '/api/v2/returns/get_reverse_tracking_info', q: daDevolucao, ligada: true },
+        { ep: '/api/v2/returns/get_return_tracking_info', q: daDevolucao, ligada: true },
+        { ep: '/api/v2/logistics/get_tracking_info', q: doPedido, ligada: false }
       ];
-      for (const { ep, q } of candidatos) {
+      const abertaEm = (detalhe && detalhe.create_time) || (achado && achado.create_time) || null;
+      for (const { ep, q, ligada } of candidatos) {
+        if (!ligada && (qual.outras || []).length) { passos.push({ passo: 'tracking_reverso', endpoint: ep, ok: false, erro: 'nao consultado: a venda tem mais de uma devolucao, e este rastreio e do pedido inteiro' }); continue; }
         try {
           const rt = await shopee.shopeeApiCall(req.loja, ep, 'GET', null, q);
           const erro = (rt.data && rt.data.error) ? (rt.data.error + ' / ' + (rt.data.message || '')) : null;
           if (!erro && rt.data && rt.data.response) {
-            trkCru = rt.data; trkPasso = ep;
-            // procura o evento de "entregue/devolvido" e seu timestamp
-            let melhor = null;
-            (function varre(o, prof) {
-              if (!o || prof > 7) return;
-              if (Array.isArray(o)) { o.forEach(x => varre(x, prof + 1)); return; }
-              if (typeof o !== 'object') return;
-              const txt = String(o.description || o.logistics_status || o.status || o.tracking_info || o.message || '');
-              const t = o.update_time || o.timestamp || o.ctime || o.time || o.status_update_time || null;
-              if (t && (/deliver|devolv|entregue|received|arrived/i.test(txt) || /DELIVERY_DONE/i.test(txt))) {
-                const n = Number(t); if (n > 1e9 && n < 2e10 && (!melhor || n > melhor)) melhor = n;
-              }
-              for (const k of Object.keys(o)) if (o[k] && typeof o[k] === 'object') varre(o[k], prof + 1);
-            })(rt.data.response, 0);
-            if (melhor) chegouEm = new Date(melhor * 1000).toISOString();
-            passos.push({ passo: 'tracking_reverso', endpoint: ep, query: q, ok: true, chegou_em: chegouEm, cru: diag ? trkCru : undefined });
-            break;
+            const quando = _consDev.horaDaChegada(rt.data.response, { ligada, returnSn, abertaEm });
+            passos.push({ passo: 'tracking_reverso', endpoint: ep, query: q, ok: true, chegou_em: quando ? new Date(quando * 1000).toISOString() : null, cru: diag ? rt.data : undefined });
+            if (quando) { chegouEm = new Date(quando * 1000).toISOString(); break; }
           } else {
             passos.push({ passo: 'tracking_reverso', endpoint: ep, query: q, ok: false, erro: erro || 'sem response', cru: diag ? rt.data : undefined });
           }
@@ -1838,6 +1835,9 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
       aberto_em: fonte.create_time ? new Date(fonte.create_time * 1000).toISOString() : null,
       atualizado_em: fonte.update_time ? new Date(fonte.update_time * 1000).toISOString() : null,
       canal_reverso: fonte.reverse_logistics_channel_name || null,
+      outras_devolucoes: (qual.outras || []).length ? qual.outras : undefined,   // (A272) as outras desta venda (ex.: a que o comprador cancelou)
+      // (A272) achei esta, mas um trecho da lista nao foi lido: pode haver outra desta venda que eu nao vi
+      aviso: listErro && !req.query.return_sn ? 'a lista de devolucoes nao foi lida inteira (' + String(listErro).slice(0, 120) + ') — pode haver outra devolucao desta venda' : undefined,
       dica: chegouNoEstoque
         ? (chegouEm ? null : 'chegou no estoque, mas a data exata nao veio do tracking — rode com &diag=1 pra ver o cru dos endpoints tentados')
         : 'ainda nao consta chegada no estoque (reverse_logistics_status != DELIVERY_DONE)',
