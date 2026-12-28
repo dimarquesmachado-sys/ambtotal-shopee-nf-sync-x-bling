@@ -386,9 +386,27 @@ function cnpjDoBloco(dados, tag) {
   const m = bloco && /<CNPJ>\s*(\d{14})\s*<\/CNPJ>/.exec(bloco[1]);
   return m ? m[1] : null;
 }
+/* (Codex #54) o CNPJ deduzido do pacote fica GUARDADO: até a 1ª nota ser confirmada como importada, cada busca deduzia de novo — e uma
+   busca curta que só trouxesse nota de fora trocava a empresa, e as pendentes de verdade saíam do lote. A env e as notas importadas
+   mandam sobre ele. */
+function arqCnpjDeduzido(lojaKey) { return path.join(NF_DIR, '_cnpj-deduzido-' + lojaKey + '.json'); }
+function cnpjConhecido(loja) {
+  const c = cnpjDaLoja(loja);
+  if (c) return c;
+  try { const j = JSON.parse(fs.readFileSync(arqCnpjDeduzido(loja.key), 'utf8')); return raizCnpj(j && j.cnpj) ? j.cnpj : null; } catch (e) { return null; }
+}
 function cnpjEsperado(loja, saidas) {
-  const sabido = cnpjDaLoja(loja);
+  const sabido = cnpjConhecido(loja);
   if (sabido) return sabido;
+  const deduzido = cnpjDaMaioria(saidas);
+  if (deduzido) {
+    const arq = arqCnpjDeduzido(loja.key);
+    try { ensureDir(NF_DIR); fs.writeFileSync(arq + '.tmp', JSON.stringify({ cnpj: deduzido, em: new Date(Date.now()).toISOString() })); fs.renameSync(arq + '.tmp', arq); }
+    catch (e) { console.error('[fbs-nf][' + loja.key + '] não guardei o CNPJ deduzido: ' + e.message); }
+  }
+  return deduzido;
+}
+function cnpjDaMaioria(saidas) {
   const cont = new Map();
   for (const it of saidas || []) { const c = cnpjDaChave(it.chave); if (raizCnpj(c)) cont.set(raizCnpj(c), { n: ((cont.get(raizCnpj(c)) || {}).n || 0) + 1, c }); }
   const [maior] = [...cont.values()].sort((a, b) => b.n - a.n);
@@ -523,7 +541,7 @@ function reconstruirDePara(lojaKey) {
   try { nomes = fs.readdirSync(NF_DIR); } catch (e) { return { ok: false, erro: 'pasta de NFs não existe ainda' }; }
   const zips = nomes.filter(n => n.startsWith(lojaKey + '-') && /\.zip$/i.test(n));
   let xmls = 0, comPedido = 0, semPedido = 0, ruins = 0, zipsRuins = 0, semChave = 0, deFora = 0;
-  const esperado = cnpjDaLoja({ key: lojaKey });
+  const esperado = cnpjConhecido({ key: lojaKey });
   /* Codex #17 r2 (P1): a rotina APAGA os ZIPs antigos (limpar()), então esta varredura só
      alcança o que ainda está em disco — prometer 'preencher o passado' sem dizer até onde
      seria mentira. A resposta declara a janela coberta; nota mais velha que isso só volta
@@ -861,7 +879,9 @@ async function rodada(loja, opts, avisoPrazo) {
   faltantes.ilegivel = sep.ilegiveis || [];
   const imp = lerImportadas(loja.key);
   /* (Codex A241) só as notas desta empresa seguem: o lote, o de-para e o CNPJ aprendido saem delas */
-  const esperado = cnpjEsperado(loja, sep.saida);
+  /* (a dedução, quando precisa, olha também as pendentes do lote que já está publicado) */
+  const loteDeAntes = lotesDe(loja.key, 'saida')[0], deAntes = loteDeAntes ? lerLote(loteDeAntes) : null, noPacote = new Set(sep.saida.map(i => i.chave));
+  const esperado = cnpjEsperado(loja, sep.saida.concat(deAntes && deAntes.ok ? deAntes.itens.filter(i => !noPacote.has(i.chave)) : []));
   const s1 = daLojaOuNao(sep.saida, 'saida', esperado), e1 = daLojaOuNao(sep.entrada, 'entrada', esperado);
   sep.saida = s1.daLoja; sep.entrada = e1.daLoja;
   const outroEmitente = s1.fora.concat(e1.fora);
@@ -886,10 +906,11 @@ async function rodada(loja, opts, avisoPrazo) {
     const anterior = ult ? lerLote(ult) : null;
     // (A241) o lote publicado antes deste conserto pode ter nota de outra empresa: ela não passa pro lote novo — e o lote é refeito sem
     // ela mesmo sem nota nova (o publicado nunca muda, e a extensão não importa o que tem nota de fora: ver estadoAtual)
-    const doAnterior = anterior && anterior.ok ? daLojaOuNao(anterior.itens.filter(i => !ja.has(i.chave)), tipo, esperado) : { daLoja: [], fora: [] };
+    // (Codex #54) olha o lote INTEIRO: a de fora que já tinha sido marcada continua dentro do ZIP
+    const doAnterior = anterior && anterior.ok ? daLojaOuNao(anterior.itens, tipo, esperado) : { daLoja: [], fora: [] };
     if (!novas.length && !doAnterior.fora.length) continue;
     if (anterior && !anterior.ok) faltantes.ilegivel.push({ lote: ult, motivo: anterior.erro });
-    const pendAnt = doAnterior.daLoja;
+    const pendAnt = doAnterior.daLoja.filter(i => !ja.has(i.chave));
     const jaNoLote = new Set(pendAnt.map(i => i.chave));
     const acrescimo = novas.filter(i => !jaNoLote.has(i.chave));
     if (!acrescimo.length && !(doAnterior.fora.length && pendAnt.length)) continue;
@@ -979,17 +1000,17 @@ function estadoAtual(loja) {
   const imp = lerImportadas(loja.key);   // ilegível = erro (a rota responde 500 dizendo), nunca "nada importado"
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
   const ilegiveis = [], comNotaDeFora = [];
-  const sabido = cnpjDaLoja(loja);
+  const sabido = cnpjConhecido(loja);
   function novasDoLote(nome, jaSet, tipo) {
     if (!nome) return { arquivo: null, novas: 0 };
     const l = lerLote(nome);
     if (!l.ok) { ilegiveis.push(l.erro); return { arquivo: null, ilegivel: nome, novas: 0 }; }
-    const pend = l.itens.filter(i => !jaSet.has(i.chave));
     /* (A241) o lote de antes do conserto com nota de outra empresa: não é oferecido (importar levaria a nota junto) — a próxima busca
        publica outro só com as desta. Sem as desta, não há nada a fazer. */
-    const q = sabido ? daLojaOuNao(pend, tipo, sabido) : { daLoja: pend, fora: [] };
-    if (q.fora.length && q.daLoja.length) { comNotaDeFora.push(nome); return { arquivo: null, novas: 0 }; }
-    return { arquivo: nome, novas: q.daLoja.length };
+    const q = sabido ? daLojaOuNao(l.itens, tipo, sabido) : { daLoja: l.itens, fora: [] };   // (Codex #54) o ZIP inteiro, não só o que falta marcar
+    const novas = q.daLoja.filter(i => !jaSet.has(i.chave)).length;
+    if (q.fora.length && novas) { comNotaDeFora.push(nome); return { arquivo: null, novas: 0 }; }
+    return { arquivo: nome, novas };
   }
   const s = novasDoLote(zSaida, jaSaida, 'saida');
   const e = novasDoLote(zEntrada, jaEntrada, 'entrada');

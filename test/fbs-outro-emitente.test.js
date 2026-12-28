@@ -75,11 +75,30 @@ const naData = (iso, fn) => { Date.now = () => Date.parse(iso); try { return fn(
   const rec = fbs.reconstruirDePara('amb');
   assert.deepStrictEqual([rec.de_outra_empresa, !!fbs.acharPorPedido('amb', '2612PED21'), fbs.acharPorPedido('amb', '2612PED22')], [1, true, null], 'refazer o de-para pelos ZIPs do disco também não a traz');
 
+  /* (Codex #54) a de fora já MARCADA como importada continua dentro do ZIP: o lote também não é oferecido, e é refeito */
+  limpo(); fbs.marcarImportadas('amb', 'saida', [chave(900, AMB), chave(901, AMB), chave(24, OUTRA)]);
+  const z2 = new AdmZip(); [nota(23), nota(24, { chaveDe: OUTRA, emit: OUTRA })].forEach((x) => z2.addFile(x.nome, x.dados));
+  fs.writeFileSync(path.join(fbs.NF_DIR, 'amb-saida-v1000-abc.zip'), z2.toBuffer());
+  e = fbs.estadoAtual(LOJA);
+  assert.deepStrictEqual([e.precisa, e.arquivo_saida, /tem nota de outra empresa/.test(e.alerta)], [false, null, true]);
+  pacote(nota(900));
+  await fbs.rotina(LOJA, { dias: 1 });
+  assert.deepStrictEqual([doLote('saida'), fbs.estadoAtual(LOJA).novas_saida], [[23], 1]);
+
   /* ═══ A241 — a 1ª busca de uma empresa nova (sem CNPJ conhecido) ═══ */
   limpo();
   pacote(nota(31), nota(32), nota(33, { chaveDe: OUTRA, emit: OUTRA }));
   await fbs.rotina(LOJA, { dias: 1 });
   assert.deepStrictEqual(doLote('saida'), [31, 32], 'a maioria do pacote é de uma empresa só: é ela');
+  /* (Codex #54) a busca seguinte, antes de alguém importar, só traz nota de fora: a empresa não muda */
+  pacote(nota(33, { chaveDe: OUTRA, emit: OUTRA }), nota(34, { chaveDe: OUTRA, emit: OUTRA }), nota(35, { chaveDe: OUTRA, emit: OUTRA }));
+  r = await fbs.rotina(LOJA, { dias: 1 });
+  assert.deepStrictEqual([doLote('saida'), r.outro_emitente.length, fbs.estadoAtual(LOJA).novas_saida], [[31, 32], 3, 2], 'as pendentes de verdade continuam');
+  /* sem a dedução guardada (o disco não gravou): as pendentes do lote contam na maioria */
+  fs.unlinkSync(path.join(fbs.NF_DIR, '_cnpj-deduzido-amb.json'));
+  pacote(nota(33, { chaveDe: OUTRA, emit: OUTRA }));
+  await fbs.rotina(LOJA, { dias: 1 });
+  assert.deepStrictEqual(doLote('saida'), [31, 32]);
   limpo();
   pacote(nota(31), nota(33, { chaveDe: OUTRA, emit: OUTRA }));
   r = await fbs.rotina(LOJA, { dias: 1 });
