@@ -68,6 +68,13 @@ const NUNCA = () => new Promise(() => {});
     deixa = 1; T.comecar(amb, ['S1', 'S2'], pecas); await T.acabar('amb'); assert.deepStrictEqual([subiram, TV.quemOcupa('amb')], [[], null], 'sem gravar qual vai, não sobe');
   } finally { fs.writeFileSync = w; }
   assert.deepStrictEqual([T.estado('amb').interrompido, T.estado('amb').faltam], [true, ['S1', 'S2']]);
+  /* só a anotação de antes de subir falhou, e a gravação seguinte passou (Codex, no PR #65): não é resultado do pedido — ele continua faltando */
+  const umaFalha = async (qual, faz) => { let n = 0; fs.writeFileSync = (f, ...a) => { if (++n === qual) throw new Error('EIO'); return w(f, ...a); }; try { await faz(); } finally { fs.writeFileSync = w; } };
+  zerar(); await umaFalha(2, async () => { T.comecar(amb, ['S1', 'S2'], pecas); await T.acabar('amb'); });
+  e = T.estado('amb'); assert.deepStrictEqual([subiram, e.feitos, e.fim, e.interrompido, e.faltam, /a nota do S1 nao subiu, e o lote parou nela/.test(e.erro_fatal), T.ler('amb').subindo], [[], 0, null, true, ['S1', 'S2'], true, null], 'não subiu: não conta como feito');
+  assert.strictEqual(T.continuar(amb, pecas).faltam, 2); await T.acabar('amb'); e = T.estado('amb'); assert.deepStrictEqual([subiram, st('amb'), !!e.fim, 'erro_fatal' in e], [['amb:S1', 'amb:S2'], { S1: 'nf_trocada', S2: 'nf_trocada' }, true, false], 'e o continuar termina');
+  caiu({ subindo: { order_sn: 'S1', chave: chave('S1'), em: 'antes' } }); la.S1 = '9'.repeat(44); await umaFalha(1, async () => { T.continuar(amb, pecas); await T.acabar('amb'); });
+  assert.deepStrictEqual([subiram, T.ler('amb').subindo.em, T.estado('amb').faltam], [[], 'antes', ['S1']], 'a dúvida de antes continua guardada');
 
   /* ═══ o servidor de verdade, morto no meio ═══ */
   zerar(); console.log = cl;

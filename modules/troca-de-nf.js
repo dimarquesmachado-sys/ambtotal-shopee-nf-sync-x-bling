@@ -83,8 +83,9 @@ async function andar(loja, lote, pecas, soltar) {
   try {
     for (const sn of faltam(lote)) {
       const duvida = lote.subindo || null; let linha;
-      try { linha = await trocarUma(loja, sn, pecas, { duvida, antesDeSubir: (nf) => { lote.subindo = { order_sn: sn, chave: nf.chave, em: new Date().toISOString() }; try { gravar(lote); } catch (e) { throw new Error('nao consegui guardar o andamento (' + e.message + '): esta nota nao subiu'); } } }); }
-      catch (e) { linha = { order_sn: sn, status: 'erro', detalhe: String(e.message || e).slice(0, 200) }; }
+      try { linha = await trocarUma(loja, sn, pecas, { duvida, antesDeSubir: (nf) => { lote.subindo = { order_sn: sn, chave: nf.chave, em: new Date().toISOString() }; try { gravar(lote); } catch (e) { lote.subindo = duvida; throw Object.assign(new Error('nao consegui guardar o andamento (' + e.message + '): a nota do ' + sn + ' nao subiu, e o lote parou nela'), { semAndamento: true }); } } }); }
+      /* o disco recusou a anotação: não é resultado do pedido (nada subiu). O lote para e ele continua faltando (Codex, no PR #65) */
+      catch (e) { if (e && e.semAndamento) throw e; linha = { order_sn: sn, status: 'erro', detalhe: String(e.message || e).slice(0, 200) }; }
       lote.resultados.push(linha); lote.subindo = null;
       gravar(lote);   // (sem gravar, para aqui: o que esta no disco e o passo anterior)
       await espera(1500);
