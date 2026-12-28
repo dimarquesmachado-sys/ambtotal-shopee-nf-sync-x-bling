@@ -691,6 +691,25 @@ function lerUltimoLote(lojaKey, tipo) {
   }
   return r;
 }
+/* o lote grande publicado antes de existirem as partes: refeito em partes com o que falta importar. Nao depende do que a Shopee devolve — a
+   busca sem nenhuma nota no periodo tambem o destrava (Codex #59) */
+function dividirOGrande(loja, faltantes) {
+  for (const tipo of ['saida', 'entrada']) {
+    try {
+      const l = lerUltimoLote(loja.key, tipo);
+      if (!l.grande) continue;
+      const ja = new Set(lerImportadas(loja.key)[tipo]), sabido = cnpjConhecido(loja);
+      const faltam = (sabido ? daLojaOuNao(l.itens, tipo, sabido).daLoja : l.itens).filter(i => !ja.has(i.chave));
+      if (faltam.length) { faltantes.ilegivel.push(...l.erros); publicarLote(loja.key, tipo, faltam); }
+    } catch (e) { faltantes.publicar = e.message; console.error(`[fbs-nf][${loja.key}] ${e.message}`); }
+  }
+}
+/* o que falta importar do ultimo lote inteiro, e o que nele nao se le — pro raio-x (o estadoAtual diz so a parte que a extensao importa AGORA) */
+function pendentesDoUltimoLote(loja, tipo) {
+  const l = lerUltimoLote(loja.key, tipo), ja = new Set(lerImportadas(loja.key)[tipo]), sabido = cnpjConhecido(loja);
+  const daLoja = sabido ? daLojaOuNao(l.itens, tipo, sabido).daLoja : l.itens;
+  return { nomes: l.nomes, total: l.itens.length, ja_marcadas: l.itens.filter(i => ja.has(i.chave)).length, pendentes: daLoja.filter(i => !ja.has(i.chave)).map(i => i.chave), ilegiveis: l.erros.map(x => x.lote) };
+}
 /* corta no meio ate caber. A nota que sozinha nao cabe fica na parte dela, por ultimo. → [{ itens, buf }] */
 function dividirEmPartes(itens) {
   const corta = (l) => { const buf = montarZip(l); if (buf.length <= LOTE_MAX_BYTES || l.length < 2) return [{ itens: l, buf }]; const m = Math.ceil(l.length / 2); return corta(l.slice(0, m)).concat(corta(l.slice(m))); };
@@ -844,6 +863,8 @@ async function rodada(loja, opts, avisoPrazo) {
   const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null, emitente: null };
   const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertasDaLoja(loja.key, rod) }; };
 
+  dividirOGrande(loja, faltantes);   // (28/12, A244)
+
   // etapa 1: gera tarefas de cada tipo de documento pedido
   let requestIds = [];
   const errosGerar = [];   /* Codex #18 r2: recusa na geração também ensina */
@@ -957,14 +978,13 @@ async function rodada(loja, opts, avisoPrazo) {
     // (A241) o lote publicado antes deste conserto pode ter nota de outra empresa: ela não passa pro lote novo — e o lote é refeito sem
     // ela mesmo sem nota nova (o publicado nunca muda, e a extensão não importa o que tem nota de fora: ver estadoAtual)
     // (Codex #54) olha o lote INTEIRO: a de fora que já tinha sido marcada continua dentro do ZIP
-    // (28/12, A244) e o que não cabe na importação do Bling, publicado antes de existirem as partes, também é refeito sem nota nova
-    const doAnterior = daLojaOuNao(anterior.itens, tipo, esperado), refazer = doAnterior.fora.length > 0 || anterior.grande;
-    if (!novas.length && !refazer) continue;
+    const doAnterior = daLojaOuNao(anterior.itens, tipo, esperado);
+    if (!novas.length && !doAnterior.fora.length) continue;
     faltantes.ilegivel.push(...anterior.erros);
     const pendAnt = doAnterior.daLoja.filter(i => !ja.has(i.chave));
     const jaNoLote = new Set(pendAnt.map(i => i.chave));
     const acrescimo = novas.filter(i => !jaNoLote.has(i.chave));
-    if (!acrescimo.length && !(refazer && pendAnt.length)) continue;
+    if (!acrescimo.length && !(doAnterior.fora.length && pendAnt.length)) continue;
     try {
       const nomes = publicarLote(loja.key, tipo, pendAnt.concat(acrescimo));
       escrito[tipo] = { nome: nomes[0], partes: nomes.length > 1 ? nomes : undefined, qtd: pendAnt.length + acrescimo.length, novas_nesta_rodada: acrescimo.length };
@@ -1121,7 +1141,7 @@ module.exports = {
   cnpjDaLoja, cnpjDaChave,
   lerDePara, acharPorPedido, nfPedidoLoja, reconstruirDePara,
   NF_DIR, rotina, estadoAtual, marcarImportadas, chavesDoZip, caminhoZip, limpar,
-  confirmarLote, lerLote, lotesDe, ultimoLote, LOTE_MAX_BYTES, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
+  confirmarLote, lerLote, lotesDe, ultimoLote, pendentesDoUltimoLote, LOTE_MAX_BYTES, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
   lerImportadas, nfEmitente, nfChave, ymdSP,
   // expostos p/ teste
   separarXmls, daLojaOuNao, cnpjEsperado, fbsGerar, fbsAguardar, fbsBaixar,

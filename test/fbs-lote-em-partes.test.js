@@ -57,12 +57,15 @@ const calado = console.log; console.log = () => {}; console.error = () => {}; co
   let e = fbs.estadoAtual(LOJA);
   assert.deepStrictEqual([e.precisa, e.arquivo_saida, e.novas_saida, e.novas_saida_total], [true, P[0], doLote(P[0]).length, 10]);
   assert.ok(/📦 10 nota\(s\) de saída em \d partes/.test(e.alerta), 'e diz que tem mais: ' + e.alerta);
-  const rx = await raioX.raioX(LOJA, { tudo: 1, blingFetchFn: async () => ({ ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  const olhar = () => raioX.raioX(LOJA, { tudo: 1, blingFetchFn: async () => ({ ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  const rx = await olhar();
   assert.strictEqual(rx.pendentes, 10, 'o raio-x olha as pendentes de todas as partes');
   /* importa uma por vez até o fim */
   const foram = [];
   for (let i = 0; i < 30 && fbs.estadoAtual(LOJA).precisa; i++) { const a = fbs.estadoAtual(LOJA).arquivo_saida; foram.push(...doLote(a)); assert.ok(fbs.confirmarLote('amb', a).ok); }
   assert.deepStrictEqual([foram.sort((x, y) => x - y), fbs.estadoAtual(LOJA).alerta], [seq(1, 10), null], 'uma parte por vez, todas entraram, e o aviso some');
+
+  assert.strictEqual((await olhar()).veredito, 'SEM_PENDENTES', 'tudo importado não é "nenhum arquivo baixado"');
 
   /* nota nova com partes pendentes: a versão nova leva o que falta */
   limpa(); r = await buscar(notas(seq(1, 6), 30)); const p1 = r.arquivos.saida.partes[0], saiu = doLote(p1); fbs.confirmarLote('amb', p1);
@@ -86,6 +89,10 @@ const calado = console.log; console.log = () => {}; console.error = () => {}; co
   /* uma parte ilegível não leva as outras */
   limpa(); r = await buscar(notas(seq(1, 10), 30)); const ruim = r.arquivos.saida.partes[1], perdidas = doLote(ruim); fs.writeFileSync(path.join(NF, ruim), 'x');
   e = fbs.estadoAtual(LOJA); assert.ok(e.precisa && e.arquivo_saida === r.arquivos.saida.partes[0] && /ilegível/.test(e.alerta), 'as outras seguem oferecidas, e a falha aparece');
+  { const x = await olhar(); assert.deepStrictEqual([x.veredito, x.varredura_completa, x.partes_ilegiveis, x.pendentes], ['INDETERMINADO', false, [ruim], 10 - perdidas.length], 'o raio-x não fecha veredito com uma parte ilegível'); assert.ok(x.detalhe.includes(ruim)); }
+  { const guardadas = fbs.lerImportadas('amb').saida; fbs.marcarImportadas('amb', 'saida', seq(1, 10).filter((n) => !perdidas.includes(n)).map((n) => chave(n)));
+    const x = await olhar(); assert.deepStrictEqual([x.veredito, x.varredura_completa, x.pendentes], ['INDETERMINADO', false, 0], 'nem com o resto todo importado');
+    fs.writeFileSync(path.join(NF, '_importado-amb.json'), JSON.stringify({ saida: guardadas, entrada: [] })); }
   r = await buscar(notas([11], 1));
   assert.deepStrictEqual([todas(), r.rodada.faltantes.ilegivel.map((x) => x.lote)], [seq(1, 11).filter((n) => !perdidas.includes(n)), [ruim]]);
   /* os lotes que ficam são contados por versão, não por arquivo */
@@ -98,13 +105,19 @@ const calado = console.log; console.log = () => {}; console.error = () => {}; co
   e = fbs.estadoAtual(LOJA); assert.ok(e.precisa && !doLote(e.arquivo_saida).includes(1) && /A NF 1 série 1 sozinha passa do limite/.test(e.alerta), e.alerta);
   while (fbs.estadoAtual(LOJA).precisa) fbs.confirmarLote('amb', fbs.estadoAtual(LOJA).arquivo_saida);
   e = fbs.estadoAtual(LOJA); assert.deepStrictEqual([e.precisa, e.arquivo_saida, /🚨 A NF 1 série 1/.test(e.alerta), fbs.lerImportadas('amb').saida.map(num).sort()], [false, null, true, [2, 3]], 'as outras entram; ela não é oferecida nem dada como importada');
+  assert.strictEqual((await olhar()).pendentes, 1, 'o raio-x a mostra: ela está em disco e fora do Bling');
   const nada = fbs.lotesDe('amb', 'saida').length; await buscar(); assert.strictEqual(fbs.lotesDe('amb', 'saida').length, nada, 'e não publica de novo à toa');
 
   /* o lote grande de antes, num arquivo só: a próxima busca o divide, mesmo sem nota nova */
   limpa(); fs.writeFileSync(path.join(NF, 'amb-saida-v1000-abc123.zip'), notas(seq(1, 6), 30));
   e = fbs.estadoAtual(LOJA); assert.deepStrictEqual([e.precisa, /passa do limite de 3 MB do Bling — rode a busca/.test(e.alerta)], [false, true], 'não oferece o que o Bling recusa: ' + e.alerta);
-  await buscar(); e = fbs.estadoAtual(LOJA);
-  assert.deepStrictEqual([e.precisa, e.novas_saida_total, todas()], [true, 6, seq(1, 6)]);
+  fbs.marcarImportadas('amb', 'saida', [chave(6)]);
+  const gerar = shopee.shopeeApiCall; shopee.shopeeApiCall = async () => ({ ok: true, data: { result_list: [] } });   /* a Shopee não tem nada no período */
+  try { r = await fbs.rotina(LOJA, {}); } finally { shopee.shopeeApiCall = gerar; }
+  e = fbs.estadoAtual(LOJA);
+  assert.deepStrictEqual([r.sem_documento, e.precisa, e.novas_saida_total, todas()], [true, true, 5, seq(1, 5)], 'a busca que não trouxe nada também o divide');
+  limpa(); fs.writeFileSync(path.join(NF, 'amb-saida-v1000-abc123.zip'), notas(seq(1, 6), 30)); r = await buscar(notas([7], 1));
+  assert.deepStrictEqual([todas(), r.rodada.estado], [seq(1, 7), 'completa'], 'e com nota nova, tudo junto');
 
   /* ═══ A243 ═══ */
   limpa();
