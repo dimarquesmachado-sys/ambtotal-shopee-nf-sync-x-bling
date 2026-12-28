@@ -166,15 +166,18 @@ app.get('/:loja/fbs/zip/:arquivo', resolverLoja, (req, res) => {
 
 // A extensão chama isto DEPOIS de subir no Bling, pra marcar as chaves como
 // importadas (dedup). body/query: arquivo=NOME (deduz o tipo e as chaves).
-app.get('/:loja/fbs/confirmar/:arquivo', resolverLoja, (req, res) => {
+/* 28/12/2026 (Codex A250): a baixa e so das notas que o Bling CONFIRMA que tem (modules/fbs-conciliar.js) — nas duas rotas, a do painel e a
+   da extensao. `?mesmo_assim=1` (so o painel, depois de a pessoa ler quais nao estao la): marca sem conferir. */
+const _fbsConciliar = require('./modules/fbs-conciliar');
+app.get('/:loja/fbs/confirmar/:arquivo', resolverLoja, async (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   const nome = String(req.params.arquivo || '');
   if (!nome.startsWith(req.loja.key + '-') || nome.includes('/') || nome.includes('..')) return res.status(400).json({ ok: false, erro: 'nome invalido' });
   /* 16/12/2026 (Codex A237/A239/A240): baixa só no que aquele lote tem; expirado/ilegível = 409; registro que não grava = 500 */
   let c;
-  try { c = fbsNf.confirmarLote(req.loja.key, nome); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
-  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo: nome, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, erro: c.erro });
-  res.json({ ok: true, loja: req.loja.key, arquivo: nome, tipo: c.tipo, chaves: c.chaves, marcadas: c.marcadas });
+  try { c = String(req.query.mesmo_assim || '') === '1' ? fbsNf.confirmarLote(req.loja.key, nome) : await _fbsConciliar.conciliarLote(req.loja, nome); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
+  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo: nome, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, nao_estao: c.nao_estao, sem_resposta: c.sem_resposta, marcadas: c.marcadas, erro: c.erro });
+  res.json({ ok: true, loja: req.loja.key, arquivo: nome, tipo: c.tipo, chaves: c.chaves, marcadas: c.marcadas, conferindo: c.conferindo });
 });
 
 // Rota "estado" no dialeto da extensão do Magalu. IMPORTANTE: NÃO busca na
@@ -188,6 +191,9 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
        essas configuracoes pra NUNCA LIBERAR A SENHA ADMIN KEY em nenhum acesso, teste, sonda, etc"): esta rota fazia o
        mesmo — devolvia a chave de quem perguntou dentro de url_zip_saida/url_zip_entrada. O link agora sai SEM a chave;
        quem baixa (a Toolbox, 2.1.30 em diante) põe a que ela já tem guardada. */
+    /* 28/12 (Codex A250): o lote que acabou de ser importado e ainda esta sendo conferido no Bling nao e oferecido de novo */
+    const conferindo = _fbsConciliar.conferindo(req.loja.key);
+    if (conferindo) Object.assign(st, { precisa: false, novas_saida: 0, novas_entrada: 0, arquivo_saida: null, arquivo_entrada: null, motivo: 'conferindo no Bling as notas que acabaram de entrar (faltam ' + conferindo.faltam + ')' });
     const nomeSaida = st.arquivo_saida || null;
     const nomeEntrada = st.arquivo_entrada || null;
     res.json({
@@ -227,16 +233,16 @@ app.get('/:loja/fbs/ext/buscar', resolverLoja, async (req, res) => {
 });
 
 // A extensão chama isto após importar, pra marcar as chaves (dedup).
-app.get('/:loja/fbs/ext/registrar', resolverLoja, (req, res) => {
+app.get('/:loja/fbs/ext/registrar', resolverLoja, async (req, res) => {
   if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
   const arquivo = String(req.query.arquivo || '');
   if (!arquivo.startsWith(req.loja.key + '-') || arquivo.includes('/') || arquivo.includes('..')) return res.status(400).json({ ok: false, erro: 'arquivo invalido' });
   /* 16/12/2026 (Codex A237/A239/A240): o mesmo da confirmação — o lote é imutável, então a baixa é só do que a extensão baixou;
      lote expirado/ilegível = 409 (a extensão avisa que o lote volta na próxima checagem); registro que não grava = 500 */
   let c;
-  try { c = fbsNf.confirmarLote(req.loja.key, arquivo); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
-  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, erro: c.erro });
-  res.json({ ok: true, arquivo, tipo: c.tipo, marcadas: c.marcadas });
+  try { c = await _fbsConciliar.conciliarLote(req.loja, arquivo); } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
+  if (!c.ok) return res.status(c.status || 409).json({ ok: false, arquivo, tipo: c.tipo, expirado: c.expirado, ilegivel: c.ilegivel, nao_estao: c.nao_estao, sem_resposta: c.sem_resposta, marcadas: c.marcadas, erro: c.erro });
+  res.json({ ok: true, arquivo, tipo: c.tipo, marcadas: c.marcadas, conferindo: c.conferindo });
 });
 
 // RAIO-X (06/09): confere no Bling, chave a chave, as notas que este servidor
@@ -338,9 +344,11 @@ async function listar(){
   }catch(e){ document.getElementById('lista').textContent='Erro: '+e.message; }
 }
 async function confirmar(arq){
-  if(!confirm('Confirma que já subiu '+arq+' no Bling? Isso marca as notas como importadas (não aparecem mais).'))return;
-  try{ const r=await fetch('/'+LOJA+'/fbs/confirmar/'+encodeURIComponent(arq)+'?k='+K); const j=await r.json();
-    alert(j.ok ? ('Marcadas: '+JSON.stringify(j.marcadas)) : ('NÃO marcado: '+(j.erro||('HTTP '+r.status)))); listar(); }
+  if(!confirm('Confirma que já subiu '+arq+' no Bling? Vou conferir nota por nota no Bling e marcar as que estão lá.'))return;
+  try{ const u='/'+LOJA+'/fbs/confirmar/'+encodeURIComponent(arq)+'?k='+K; let r=await fetch(u), j=await r.json();
+    /* 28/12 (Codex A250): o que o Bling não confirma continua pendente — só marca se a pessoa disser, sabendo quais são */
+    if(!j.ok&&!j.expirado&&!j.ilegivel&&((j.nao_estao&&j.nao_estao.length)||j.sem_resposta)&&confirm('NÃO marquei todas: '+j.erro+'.\\n\\nMarcar mesmo assim? (só se você já viu essas notas no Bling)')){ r=await fetch(u+'&mesmo_assim=1'); j=await r.json(); }
+    alert(j.ok ? ('Marcadas: '+(j.marcadas?j.marcadas.adicionadas:0)+(j.conferindo?' (conferindo mais '+j.conferindo+' no Bling)':'')) : ('NÃO marcado: '+(j.erro||('HTTP '+r.status)))); listar(); }
   catch(e){ alert('Erro: '+e.message); }
 }
 listar();
