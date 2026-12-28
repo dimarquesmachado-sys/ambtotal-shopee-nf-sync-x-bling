@@ -49,7 +49,8 @@ function listarPendentes(loja, tipo) {
      ZIP_SEM_CHAVES_LEGIVEIS em vez de "nenhum arquivo baixado" */
   const arquivo = tipo === 'entrada' ? (st.arquivo_entrada || st.arquivo_entrada_ilegivel) : (st.arquivo_saida || st.arquivo_saida_ilegivel);
   if (!arquivo) return { arquivo: null, arquivo_gerado_em: null, total_no_zip: 0, ja_marcadas: 0, pendentes: [], quando_marcou: null };
-  const chaves = fbsNf.chavesDoZip(arquivo).filter(Boolean);
+  /* 28/12 (A244): o lote pode ter partes — o raio-x olha as pendentes de todas, não só as da que está sendo oferecida */
+  const chaves = [].concat(...fbsNf.ultimoLote(loja.key, tipo).map(n => fbsNf.chavesDoZip(n))).filter(Boolean);
   const imp = fbsNf.lerImportadas(loja.key);
   const ja = new Set(imp[tipo] || []);
   let geradoEm = null;

@@ -129,7 +129,7 @@ app.get('/:loja/fbs/pendentes', resolverLoja, (req, res) => {
   try { nomes = require('fs').readdirSync(fbsNf.NF_DIR); } catch (e) {}
   /* 16/12/2026: os lotes são imutáveis e os últimos de cada sentido ficam em disco (a extensão ainda confirma o que baixou) —
      o painel mostra só o lote VIGENTE de cada sentido (o que tem as pendentes), não os anteriores. */
-  const vigentes = new Set([fbsNf.lotesDe(req.loja.key, 'saida')[0], fbsNf.lotesDe(req.loja.key, 'entrada')[0]].filter(Boolean));
+  const vigentes = new Set([...fbsNf.ultimoLote(req.loja.key, 'saida'), ...fbsNf.ultimoLote(req.loja.key, 'entrada')]);   /* (28/12, A244) com todas as partes */
   const meus = nomes.filter(n => vigentes.has(n)).map(n => {
     let st = null; try { st = require('fs').statSync(require('path').join(fbsNf.NF_DIR, n)); } catch (e) {}
     const tipo = /-entrada-/.test(n) ? 'entrada' : (/-saida-/.test(n) ? 'saida' : '?');
@@ -193,7 +193,7 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
        quem baixa (a Toolbox, 2.1.30 em diante) põe a que ela já tem guardada. */
     /* 28/12 (Codex A250): o lote que acabou de ser importado e ainda esta sendo conferido no Bling nao e oferecido de novo */
     const conferindo = _fbsConciliar.conferindo(req.loja.key);
-    if (conferindo) Object.assign(st, { precisa: false, novas_saida: 0, novas_entrada: 0, arquivo_saida: null, arquivo_entrada: null, motivo: 'conferindo no Bling as notas que acabaram de entrar (faltam ' + conferindo.faltam + ')' });
+    if (conferindo) Object.assign(st, { precisa: false, novas_saida: 0, novas_entrada: 0, novas_saida_total: 0, novas_entrada_total: 0, arquivo_saida: null, arquivo_entrada: null, motivo: 'conferindo no Bling as notas que acabaram de entrar (faltam ' + conferindo.faltam + ')' });
     const nomeSaida = st.arquivo_saida || null;
     const nomeEntrada = st.arquivo_entrada || null;
     res.json({
@@ -207,6 +207,8 @@ app.get('/:loja/fbs/ext/estado', resolverLoja, async (req, res) => {
       precisa: st.precisa,
       novas_saida: st.novas_saida,
       novas_entrada: st.novas_entrada,
+      novas_saida_total: st.novas_saida_total,       /* (A244) o lote em partes: esta e as próximas */
+      novas_entrada_total: st.novas_entrada_total,
       importadas: st.importadas || null,
       /* 16/12/2026 (Codex A240/A246): a falha da última rodada e o lote ilegível — a extensão mostra mesmo com zero novas */
       alerta: st.alerta || null,
