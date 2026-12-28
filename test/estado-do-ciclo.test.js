@@ -19,10 +19,11 @@ const consulta = () => { const f = []; const q = { select: () => q, eq: (c, v) =
 require.cache[require.resolve('@supabase/supabase-js')] = { id: 'sb', filename: 'sb', loaded: true, exports: { createClient: () => ({ from: () => ({ insert: async (l) => { if (bancoFalha) return { error: { message: 'fora' } }; banco.push(l); return { error: null }; }, select: () => consulta() }) }) } };
 const MOD = (n) => require.resolve(path.join(__dirname, '..', 'modules', n));
 /* a Shopee e o Bling falsos */
-const M = {}; const zerar = (o) => Object.assign(M, { nf: [], prontos: [], erroNf: null, erroProntos: null, status: {}, ship: [] }, o || {});
-const lista = (l, erro) => async (loja) => { const e = M[erro]; if (e && (!M.soEm || M.soEm === loja.key)) throw new Error(e); return (M[l][loja.key] || (Array.isArray(M[l]) ? M[l] : [])).map((order_sn) => ({ order_sn })); };
+const M = {}; const zerar = (o) => Object.assign(M, { nf: [], prontos: [], erroNf: null, erroProntos: null, status: {}, situacao: {}, metade: null, ship: [] }, o || {});
+const lista = (l, erro) => async (loja) => { const e = M[erro]; if (e && (!M.soEm || M.soEm === loja.key)) throw new Error(e); return Object.assign((M[l][loja.key] || (Array.isArray(M[l]) ? M[l] : [])).map((order_sn) => ({ order_sn })), M.metade === l && loja.key === 'amb' ? { truncado: [{ motivo: 'tem mais sem cursor' }] } : {}); };
 require.cache[MOD('shopee-api.js')] = { id: 'sh', filename: MOD('shopee-api.js'), loaded: true, exports: {
   listarPedidosPendentesNf: lista('nf', 'erroNf'), listarPedidosReadyToShip: lista('prontos', 'erroProntos'),
+  situacaoDosPedidos: async (l, sns) => { M.perguntou = sns.slice().sort(); return new Map(sns.map((s) => [s, M.situacao[s] || 'fechado'])); },
   logisticaDosPedidos: async () => new Map(), ehPedidoFull: async (l, sn) => (M.status[sn] === 'full' ? { full: true, motivo: 'x' } : { full: false }),
   notaDoPedido: async (l, sn) => (M.status[sn] === 'outra_nota' ? { access_key: '9'.repeat(44), number: '9', series_number: '1' } : null),
   uploadInvoice: async (l, sn) => { if (M.status[sn] === 'outra_nota') throw Object.assign(new Error('x'), { recusa: { error: 'order.invoice_error', message: 'The invoice has already been uploaded' } }); if (M.status[sn] === 'quebra') throw new Error('instável'); },
@@ -70,8 +71,14 @@ const avisos = (o) => E.resumo(amb, o).alertas.map((a) => a.tipo);
   recua(47 * H); await ciclo(todos); s = E.resumo(amb);
   assert.deepStrictEqual([s.alertas.map((a) => a.tipo), s.alertas[3].pedidos, /não achei o pedido no Bling/.test(s.alertas[3].texto), s.pendentes.mais_antigo.horas > 48], [['pessoa', 'pessoa', 'erro', 'parado'], ['P4'], true, true]);
   /* com uma lista fora do ar, ninguém sai do estado só porque não veio */
-  await ciclo({ erroNf: 'timeout', soEm: 'amb' }); assert.strictEqual(E.resumo(amb).pendentes.total, 4);
-  await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.deepStrictEqual(E.resumo(amb).pendentes.lista.map((p) => p.order_sn), ['P1'], 'saiu das listas (enviado à mão, cancelado): sai daqui');
+  await ciclo({ erroNf: 'timeout', soEm: 'amb', situacao: { P1: 'aberto', P2: 'aberto', P4: 'nao_sei', P5: 'aberto' } }); assert.strictEqual(E.resumo(amb).pendentes.total, 4);
+  /* (Codex #61) passou de 7 dias e sumiu das listas sem ninguém resolver: fica, e o aviso também */
+  await ciclo({ situacao: { P1: 'aberto', P2: 'nao_sei', P4: 'fechado', P5: 'aberto' } }); s = E.resumo(amb);
+  assert.deepStrictEqual([M.perguntou, s.pendentes.lista.map((p) => p.order_sn).sort(), s.alertas.filter((a) => a.tipo === 'pessoa').map((a) => a.pedidos[0])], [['P1', 'P2', 'P4', 'P5'], ['P1', 'P2', 'P5'], ['P1', 'P2']], 'só sai o que a Shopee diz que andou');
+  /* (Codex #61) a lista pela metade: o que veio é feito, mas o ciclo não é completo */
+  { const completo = E.resumo(amb).ultimo_completo; recua(1000); r = await ciclo({ nf: { amb: ['P1', 'P6'] }, metade: 'nf', status: jeitos, situacao: { P2: 'aberto', P5: 'aberto' } }); s = E.resumo(amb);
+    assert.deepStrictEqual([r.amb.sucessos, r.amb.erros, s.ultimo_ciclo.listas.aguardando_nf, s.ultimo_completo < completo, s.pendentes.total], [1, 1, 'a lista veio incompleta (tem mais sem cursor)', true, 3], JSON.stringify(r.amb)); }
+  await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.deepStrictEqual(E.resumo(amb).pendentes.lista.map((p) => p.order_sn), ['P1'], 'saiu das listas (enviado à mão, cancelado): sai daqui'); assert.deepStrictEqual(M.perguntou, ['P2', 'P5'], 'e só pergunta pelos que não estão nelas');
   /* mudou de motivo: a conta do aviso recomeça, a idade não */
   await ciclo({ nf: { amb: ['P1'] }, status: { P1: 'volumes' } }); s = E.resumo(amb); assert.deepStrictEqual([s.alertas, s.pendentes.mais_antigo.horas > 48, s.pendentes.mais_antigo.status], [[], true, 'multi_volume_conferir']);
   /* o tempo do ciclo não dá pra todos */
@@ -84,7 +91,7 @@ const avisos = (o) => E.resumo(amb, o).alertas.map((a) => a.tipo);
   await ciclo({ nf: { amb: ['P6'] } }); bl.criarBuscaPorJanela = cb; recua(31 * MIN);
   assert.ok(/^o ciclo parou no meio: quebrou aqui \(desde/.test(E.resumo(amb).alertas[0].texto), JSON.stringify(E.resumo(amb).alertas));
   fs.writeFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), '{cort'); assert.strictEqual(E.resumo(amb).pendentes.total, 0); await ciclo({}); assert.ok(E.resumo(amb).ultimo_completo);
-  const antes = fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'); await engine.cicloTodasLojas({ dryRun: true }); assert.strictEqual(fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'), antes);
+  recua(5000); const antes = fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'); await engine.cicloTodasLojas({ dryRun: true }); assert.strictEqual(fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'), antes);
 
   /* ═══ A278 — o mesmo número em duas lojas ═══ */
   zerar({ nf: { amb: ['IGUAL'], girassol: ['IGUAL'] } }); banco.length = 0;

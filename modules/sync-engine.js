@@ -251,15 +251,20 @@ async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = 
   // 2) READY_TO_SHIP: pedidos que ja tem NF mas podem ter envio nao organizado
   /* 28/12/2026 (Codex A276): a lista que falhou CONTA como erro e fica no estado da loja (estado-do-ciclo.js); a outra segue — antes, sem a dos
      que esperam NF nada rodava, e sem a dos prontos o resumo dizia "nenhum pendente, zero erros" */
+  const falhou = (qual, nome, motivo) => {
+    console.error(`[sync-engine][${loja.key}] Erro listando ${nome}:`, motivo);
+    resultado.listas[qual] = motivo.slice(0, 300);
+    resultado.erros++;
+    resultado.erro_geral = [resultado.erro_geral, nome + ': ' + resultado.listas[qual]].filter(Boolean).join(' | ');
+  };
   const listar = async (qual, nome, fn) => {
-    try { return await fn(); }
-    catch (e) {
-      console.error(`[sync-engine][${loja.key}] Erro listando ${nome}:`, e.message);
-      resultado.listas[qual] = String(e.message || e).slice(0, 300);
-      resultado.erros++;
-      resultado.erro_geral = [resultado.erro_geral, nome + ': ' + resultado.listas[qual]].filter(Boolean).join(' | ');
-      return [];
-    }
+    try {
+      const l = await fn();
+      if (!l.truncado) return l;
+      /* (Codex #61) veio pela metade: o que veio é feito, mas a lista não foi lida inteira */
+      falhou(qual, nome, 'a lista veio incompleta (' + l.truncado.map(t => t.motivo).join(', ').slice(0, 120) + ')');
+      return l;
+    } catch (e) { falhou(qual, nome, String(e.message || e)); return []; }
   };
   const pendentesNf = await listar('aguardando_nf', 'INVOICE_PENDING', () => shopee.listarPedidosPendentesNf(loja, 7));
   const readyToShip = await listar('prontos', 'READY_TO_SHIP', () => shopee.listarPedidosReadyToShip(loja, 7));
@@ -270,6 +275,12 @@ async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = 
   for (const p of readyToShip) if (!mapa.has(p.order_sn)) mapa.set(p.order_sn, p);
   const listaPedidos = porEspera(loja.key, Array.from(mapa.values()));
   Object.defineProperty(resultado, 'na_lista', { value: listaPedidos.map(p => p.order_sn), enumerable: false });   // (pro estado; fora da resposta)
+  /* (Codex #61) os que ficaram pra trás e não estão nas listas (que só cobrem 7 dias): pergunta por eles, em vez de supor que foram resolvidos */
+  if (!dryRun) {
+    const fora = Object.keys(estado.ler(loja.key).pendentes || {}).filter(sn => !mapa.has(sn));
+    const sit = fora.length && typeof shopee.situacaoDosPedidos === 'function' ? await shopee.situacaoDosPedidos(loja, fora) : new Map();
+    Object.defineProperty(resultado, 'fora_da_lista', { value: Object.fromEntries(sit), enumerable: false });
+  }
 
   if (listaPedidos.length === 0) {
     console.log(`[sync-engine][${loja.key}] ` + (resultado.erro_geral ? 'nada pra fazer com o que deu pra ler — uma lista falhou' : 'Nenhum pedido pendente (NF ou envio)'));

@@ -333,6 +333,19 @@ async function listarPedidosReadyToShip(loja, diasAtras = 7) {
   return listarPedidosPorStatus(loja, 'READY_TO_SHIP', diasAtras);
 }
 
+/* 28/12/2026 (Codex #61): o pedido que o motor acompanha e saiu das listas foi mesmo resolvido? As listas só cobrem 7 dias de criação: não aparecer
+   nelas não quer dizer enviado. → Map(order_sn → 'aberto' | 'fechado' | 'nao_sei') */
+const PEDIDO_FECHADO = new Set(['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED', 'CANCELLED', 'IN_CANCEL', 'TO_RETURN']);
+async function situacaoDosPedidos(loja, sns) {
+  const m = new Map(sns.map((s) => [s, 'nao_sei']));
+  for (let i = 0; i < sns.length; i += 50) {
+    try {
+      for (const p of await buscarDetalhesPedidos(loja, sns.slice(i, i + 50), 'order_status')) if (p && m.has(p.order_sn) && p.order_status) m.set(p.order_sn, PEDIDO_FECHADO.has(String(p.order_status).toUpperCase()) ? 'fechado' : 'aberto');
+    } catch (e) { console.warn(`[shopee-api][${loja.key}] situação dos pedidos acompanhados: ${String(e.message || e).slice(0, 160)}`); }
+  }
+  return m;
+}
+
 async function buscarDetalhesPedidos(loja, orderSnList, campos = 'invoice_data,item_list,shipping_carrier,recipient_address') {
   if (orderSnList.length === 0) return [];
   if (orderSnList.length > 50) orderSnList = orderSnList.slice(0, 50);
@@ -931,6 +944,7 @@ module.exports = {
   escrowPedido,
   conferirEscrow,
   refreshShopeeToken,
+  situacaoDosPedidos,
   getValidShopeeToken,
   loadShopeeTokens,
   saveShopeeTokens,
