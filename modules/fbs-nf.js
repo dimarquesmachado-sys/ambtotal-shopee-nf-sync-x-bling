@@ -199,6 +199,24 @@ function avisoPrazoCnpj(loja) {
     + `Render > Shopee-Sync-Organizar-Envio-Coleta > Environment.`;
 }
 
+/* 28/12/2026 (Codex A245 — "A instrução de recuperação manda desligar um campo obrigatório desde outubro"): o que dizer quando a
+   Shopee RECUSA a geração, no MESMO calendário do aviso de prazo. Com o envio do CNPJ ligado, qualquer erro mandava DESLIGAR a
+   env — certo até 29/10, errado de 30/10 em diante: seguir a instrução tirava um campo que a Shopee exige. Agora:
+     antes da data, ligado          → desligar (a Shopee ainda recusa o campo);
+     da data em diante, sem CNPJ    → o que falta (a mesma frase do aviso de prazo);
+     da data em diante, com o CNPJ  → a etapa que falhou, tentar de novo, e conferir o CNPJ se repetir — nunca desligar. */
+function conselhoDaRecusa(loja) {
+  const ligado = String(process.env.FBS_ENVIAR_CNPJ || '') === '1';
+  const naoESemFull = ' — ISTO NAO E "empresa sem Full": e erro da API. NAO declare ' + loja.prefixo + '_FBS=0 por causa disto.';
+  if (Date.now() < CNPJ_OBRIGATORIO_EM) {
+    return ligado ? ' — FBS_ENVIAR_CNPJ esta LIGADO. A Shopee so aceita o campo CNPJ a partir de 30/10/2026; DESLIGUE a env e a busca volta.' : naoESemFull;
+  }
+  const falta = avisoPrazoCnpj(loja);
+  if (falta) return ' — ' + falta;
+  return naoESemFull + ' A etapa que falhou foi o pedido das notas (generate_fbs_invoices): a proxima busca tenta de novo sozinha, '
+    + 'ou rode agora (Ctrl+Alt+S). Se repetir, confira se o CNPJ enviado (final ' + String(cnpjDaLoja(loja) || '').slice(-6) + ') e o do cadastro da loja na Shopee — o CNPJ e obrigatorio desde 30/10/2026, deixe FBS_ENVIAR_CNPJ=1.';
+}
+
 function cnpjDaChave(chave) {
   const c = String(chave || '').replace(/\D/g, '');
   return c.length === 44 ? c.slice(6, 20) : null;
@@ -353,6 +371,88 @@ function nfEmitente(dados) {
   return { cnpj: cnpj ? cnpj[1] : null, nome: nome ? nome[1].trim() : null };
 }
 
+/* ═══ A NOTA É DESTA LOJA? (28/12/2026 — Codex A241, "A loja recebe XML de outro emitente no lote de saída") ════════════════
+   O pacote da Shopee pode trazer nota de outro emitente (já aconteceu: pedido que o token alcança e não é da empresa). A rotina só
+   olhava o emitente de UMA nota, pra mostrar na tela; todas iam pro ZIP e pro de-para — ou seja, pro Bling da empresa errada. Agora:
+     · SAÍDA: o emitente do XML e o da chave de acesso têm que ser da empresa da loja;
+     · ENTRADA (retorno, devolução): o emissor pode ser de fora — aí o DESTINATÁRIO tem que ser a empresa;
+     · compara a RAIZ do CNPJ (os 8 primeiros): filial é a mesma empresa. As três do dono têm raízes diferentes;
+     · qual é o CNPJ da loja: FBS_CNPJ_<LOJA>, ou o das notas já importadas (cnpjDaLoja); na primeira busca de uma empresa nova, o
+       do pacote, se a maioria das saídas for de um só. Sem dar pra saber, nada vai pro lote, e o alerta pede o CNPJ.
+   A nota que não é da loja fica FORA do lote, do de-para e do aprendizado do CNPJ, e é listada (`outro_emitente`); as da loja seguem. */
+const raizCnpj = (c) => { const d = String(c || '').replace(/\D/g, ''); return d.length === 14 ? d.slice(0, 8) : null; };
+function cnpjDoBloco(dados, tag) {
+  const bloco = new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>').exec(dados.toString('utf8'));
+  const m = bloco && /<CNPJ>\s*(\d{14})\s*<\/CNPJ>/.exec(bloco[1]);
+  return m ? m[1] : null;
+}
+/* (Codex #54) o CNPJ deduzido do pacote fica GUARDADO: até a 1ª nota ser confirmada como importada, cada busca deduzia de novo — e uma
+   busca curta que só trouxesse nota de fora trocava a empresa, e as pendentes de verdade saíam do lote. A env e as notas importadas
+   mandam sobre ele. */
+function arqCnpjDeduzido(lojaKey) { return path.join(NF_DIR, '_cnpj-deduzido-' + lojaKey + '.json'); }
+function cnpjConhecido(loja) {
+  const c = cnpjDaLoja(loja);
+  if (c) return c;
+  try { const j = JSON.parse(fs.readFileSync(arqCnpjDeduzido(loja.key), 'utf8')); return raizCnpj(j && j.cnpj) ? j.cnpj : null; } catch (e) { return null; }
+}
+function cnpjEsperado(loja, saidas) {
+  const sabido = cnpjConhecido(loja);
+  if (sabido) return sabido;
+  const deduzido = cnpjDaMaioria(saidas);
+  if (deduzido) {
+    const arq = arqCnpjDeduzido(loja.key);
+    try { ensureDir(NF_DIR); fs.writeFileSync(arq + '.tmp', JSON.stringify({ cnpj: deduzido, em: new Date(Date.now()).toISOString() })); fs.renameSync(arq + '.tmp', arq); }
+    catch (e) { console.error('[fbs-nf][' + loja.key + '] não guardei o CNPJ deduzido: ' + e.message); }
+  }
+  return deduzido;
+}
+function cnpjDaMaioria(saidas) {
+  const cont = new Map();
+  for (const it of saidas || []) { const c = cnpjDaChave(it.chave); if (raizCnpj(c)) cont.set(raizCnpj(c), { n: ((cont.get(raizCnpj(c)) || {}).n || 0) + 1, c }); }
+  const [maior] = [...cont.values()].sort((a, b) => b.n - a.n);
+  return maior && maior.n * 2 > (saidas || []).length ? maior.c : null;
+}
+/* null = é da loja; senão o motivo */
+function porQueNaoEDaLoja(it, tipo, esperado) {
+  const raiz = raizCnpj(esperado), daChave = cnpjDaChave(it.chave), doXml = cnpjDoBloco(it.dados, 'emit');
+  if (!raiz) return 'não sei qual é o CNPJ desta loja';
+  if (raizCnpj(doXml) === raiz && raizCnpj(daChave) === raiz) return null;
+  if (tipo === 'entrada') {
+    if (doXml && raizCnpj(doXml) !== raizCnpj(daChave)) return 'o emitente do XML não é o da chave de acesso';
+    return raizCnpj(cnpjDoBloco(it.dados, 'dest')) === raiz ? null : 'o destinatário não é esta empresa';
+  }
+  if (!doXml) return 'o XML não diz o CNPJ do emitente';
+  return raizCnpj(doXml) !== raizCnpj(daChave) ? 'o emitente do XML não é o da chave de acesso' : 'emitida por outra empresa';
+}
+function daLojaOuNao(itens, tipo, esperado) {
+  const daLoja = [], fora = [];
+  for (const it of itens) {
+    const motivo = it.chave ? porQueNaoEDaLoja(it, tipo, esperado) : null;   // (sem chave: já contada como ilegível, e nunca publicada)
+    if (!motivo) { daLoja.push(it); continue; }
+    fora.push({ chave: it.chave, tipo, serie: String(Number(String(it.chave).slice(22, 25))), numero: String(Number(String(it.chave).slice(25, 34))), emitente: cnpjDoBloco(it.dados, 'emit') || cnpjDaChave(it.chave), motivo });
+  }
+  return { daLoja, fora };
+}
+/* as de outro emitente que já apareceram, com a data da 1ª vez: a mesma nota volta em toda busca por 30 dias — o alerta é só nos
+   2 primeiros dias, a lista fica */
+const ALERTA_EMITENTE_MS = 2 * 864e5;
+function arqOutroEmitente(lojaKey) { return path.join(NF_DIR, '_outro-emitente-' + lojaKey + '.json'); }
+function lerOutroEmitente(lojaKey) { try { const j = JSON.parse(fs.readFileSync(arqOutroEmitente(lojaKey), 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; } catch (e) { return {}; } }
+function anotarOutroEmitente(lojaKey, fora) {
+  if (!fora.length) return;
+  const reg = lerOutroEmitente(lojaKey), agora = new Date(Date.now()).toISOString();
+  for (const f of fora) reg[f.chave] = Object.assign({}, f, { em: (reg[f.chave] && reg[f.chave].em) || agora });
+  const chaves = Object.keys(reg).sort((a, b) => (reg[a].em < reg[b].em ? 1 : -1)).slice(0, 300), novo = {};
+  chaves.forEach(c => { novo[c] = reg[c]; });
+  try { ensureDir(NF_DIR); fs.writeFileSync(arqOutroEmitente(lojaKey) + '.tmp', JSON.stringify(novo)); fs.renameSync(arqOutroEmitente(lojaKey) + '.tmp', arqOutroEmitente(lojaKey)); }
+  catch (e) { console.error('[fbs-nf][' + lojaKey + '] não gravei a lista das notas de outro emitente: ' + e.message); }
+}
+function alertaOutroEmitente(lojaKey) {
+  const l = Object.values(lerOutroEmitente(lojaKey)).filter(f => f && Date.now() - Date.parse(f.em) < ALERTA_EMITENTE_MS);
+  if (!l.length) return null;
+  return '⚠️ ' + l.length + ' nota(s) do pacote da Shopee não são desta empresa e ficaram FORA do lote: ' + l.slice(0, 4).map(f => 'NF ' + f.numero + ' série ' + f.serie + ' (' + (f.emitente || 'sem CNPJ') + ', ' + f.motivo + ')').join('; ') + (l.length > 4 ? '…' : '') + '. As desta empresa seguem normais.';
+}
+
 // ── Junta vários ZIPs baixados num só conjunto de XMLs, separando por tpNF ──
 // tpNF=1 → saída (venda/remessa); tpNF=0 → entrada (retorno simbólico).
 /* 16/12/2026 (Codex A240): o ZIP (ou o XML) ilegível sumia da contagem — a rodada dizia "em dia". Agora é contado, com a
@@ -440,7 +540,8 @@ function reconstruirDePara(lojaKey) {
   let nomes = [];
   try { nomes = fs.readdirSync(NF_DIR); } catch (e) { return { ok: false, erro: 'pasta de NFs não existe ainda' }; }
   const zips = nomes.filter(n => n.startsWith(lojaKey + '-') && /\.zip$/i.test(n));
-  let xmls = 0, comPedido = 0, semPedido = 0, ruins = 0, zipsRuins = 0, semChave = 0;
+  let xmls = 0, comPedido = 0, semPedido = 0, ruins = 0, zipsRuins = 0, semChave = 0, deFora = 0;
+  const esperado = cnpjConhecido({ key: lojaKey });
   /* Codex #17 r2 (P1): a rotina APAGA os ZIPs antigos (limpar()), então esta varredura só
      alcança o que ainda está em disco — prometer 'preencher o passado' sem dizer até onde
      seria mentira. A resposta declara a janela coberta; nota mais velha que isso só volta
@@ -467,6 +568,8 @@ function reconstruirDePara(lojaKey) {
         const chave = nfChave(dados, e.entryName);
         if (!chave) { semChave++; continue; }   /* Codex #17 r2: XML sem chave legível também conta */
         xmls++;
+        /* (28/12, A241) o de-para é só das notas desta empresa */
+        if (esperado && daLojaOuNao([{ nome: e.entryName, dados, chave }], /-entrada-/.test(n) ? 'entrada' : 'saida', esperado).fora.length) { deFora++; continue; }
         const ped = nfPedidoLoja(dados);
         if (ped) { comPedido++; itens.push({ chave, pedido_loja: ped }); } else semPedido++;
       }
@@ -480,7 +583,7 @@ function reconstruirDePara(lojaKey) {
              janela_em_disco: { mais_velho: maisVelho, mais_novo: maisNovo },
              erro: e.message, aviso: 'NADA foi gravado — o mapa segue como estava' };
   }
-  return { ok: true, loja: lojaKey, zips: zips.length, zip_ilegivel: zipsRuins, xmls, com_pedido: comPedido,
+  return { ok: true, loja: lojaKey, zips: zips.length, zip_ilegivel: zipsRuins, xmls, com_pedido: comPedido, de_outra_empresa: deFora || undefined,
            sem_pedido: semPedido, sem_chave: semChave, xml_ilegivel: ruins,
            janela_em_disco: { mais_velho: maisVelho, mais_novo: maisNovo },
            aviso: 'a rotina apaga ZIPs antigos — nota anterior à janela acima só volta consultando a Shopee de novo',
@@ -604,9 +707,12 @@ function alertaDaRodada(rod) {
   if (f.download && f.download.length) partes.push(f.download.length + ' download(s) falharam (' + String(f.download[0].motivo || '').slice(0, 80) + ')');
   if (f.ilegivel && f.ilegivel.length) partes.push(f.ilegivel.length + ' arquivo(s) ilegível(is)');
   if (f.publicar) partes.push(f.publicar);
+  if (f.emitente) partes.push(f.emitente);
   return (rod.estado === 'falha' ? '🚨 A última busca de NF do Shopee Full FALHOU: ' : '⚠️ A última busca de NF do Shopee Full veio INCOMPLETA: ')
     + partes.join('; ') + '. Pode haver nota que não apareceu — rode a busca de novo (Ctrl+Alt+S).';
 }
+/* o que a tela, a extensão e o cron mostram: a falta da última busca e as notas de outra empresa */
+function alertasDaLoja(lojaKey, rod) { return [alertaDaRodada(rod), alertaOutroEmitente(lojaKey)].filter(Boolean).join('\n') || null; }
 function gravarRodada(lojaKey, estado, faltantes) {
   const antes = lerRodada(lojaKey);
   const agora = new Date().toISOString();
@@ -617,7 +723,7 @@ function gravarRodada(lojaKey, estado, faltantes) {
 }
 function estadoDaRodada(faltantes, baixouAlgo) {
   const f = faltantes;
-  const falta = (f.gerar.length + f.tarefas_erro.length + f.processando.length + f.download.length + f.ilegivel.length) > 0 || f.consulta > 0 || !!f.publicar;
+  const falta = (f.gerar.length + f.tarefas_erro.length + f.processando.length + f.download.length + f.ilegivel.length) > 0 || f.consulta > 0 || !!f.publicar || !!f.emitente;
   if (!falta) return 'completa';
   return baixouAlgo ? 'parcial' : 'falha';
 }
@@ -684,8 +790,8 @@ async function rodada(loja, opts, avisoPrazo) {
   const docStatus = 1; // autorizadas
 
   /* o que faltou nesta rodada, por etapa (Codex A246) */
-  const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null };
-  const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertaDaRodada(rod) }; };
+  const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null, emitente: null };
+  const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertasDaLoja(loja.key, rod) }; };
 
   // etapa 1: gera tarefas de cada tipo de documento pedido
   let requestIds = [];
@@ -719,7 +825,6 @@ async function rodada(loja, opts, avisoPrazo) {
     //   nenhum erro    -> periodo sem nota, ou empresa sem Full   (calmo)
     //   erro da API    -> ALGO QUEBROU e precisa de acao          (alto)
     const houveErro = errosGerar.length > 0;
-    const cnpjLigado = String(process.env.FBS_ENVIAR_CNPJ || '') === '1';
     return {
       ok: true,
       aviso_prazo: avisoPrazo,
@@ -739,12 +844,7 @@ async function rodada(loja, opts, avisoPrazo) {
       motivo: !houveErro
         ? 'nenhuma nota de Full no periodo (ou esta empresa nao usa Full — '
           + 'se for o caso, declare ' + loja.prefixo + '_FBS=0 pra sair do ciclo)'
-        : ('⚠️ a Shopee RECUSOU o pedido: ' + errosGerar[0].slice(0, 200)
-          + (cnpjLigado
-            ? ' — FBS_ENVIAR_CNPJ esta LIGADO. A Shopee so aceita o campo CNPJ '
-              + 'a partir de 30/10/2026; DESLIGUE a env e a busca volta.'
-            : ' — ISTO NAO E "empresa sem Full": e erro da API. NAO declare '
-              + loja.prefixo + '_FBS=0 por causa disto.')),
+        : ('⚠️ a Shopee RECUSOU o pedido: ' + errosGerar[0].slice(0, 200) + conselhoDaRecusa(loja)),
       periodo: { de: ymdRotulo(start), ate: ymdRotulo(end) } };
   }
 
@@ -767,7 +867,9 @@ async function rodada(loja, opts, avisoPrazo) {
     const msgs = (st.erros || []).map(e => e && e.msg).filter(Boolean);
     return { ok: true, aviso_prazo: avisoPrazo, ...fechar(false), sem_documento: true, status: st,
              motivo: msgs.length
-               ? ('a Shopee recusou os documentos (' + String(msgs[0]).slice(0, 200) + ') — se esta empresa não usa Full, declare ' + (loja.prefixo || '') + '_FBS=0 pra sair do ciclo')
+               ? ('a Shopee recusou os documentos (' + String(msgs[0]).slice(0, 200) + ')' + (cnpjDaLoja(loja)
+                   ? ' — a próxima busca tenta de novo sozinha, ou rode agora (Ctrl+Alt+S)'   /* (A245) já tem CNPJ de Full conhecido: ela usa Full */
+                   : ' — se esta empresa não usa Full, declare ' + (loja.prefixo || '') + '_FBS=0 pra sair do ciclo'))
                : 'nada baixado no período',
              periodo: { de: ymdRotulo(start), ate: ymdRotulo(end) } };
   }
@@ -776,6 +878,16 @@ async function rodada(loja, opts, avisoPrazo) {
   const sep = separarXmls(bufs);
   faltantes.ilegivel = sep.ilegiveis || [];
   const imp = lerImportadas(loja.key);
+  /* (Codex A241) só as notas desta empresa seguem: o lote, o de-para e o CNPJ aprendido saem delas */
+  /* (a dedução, quando precisa, olha também as pendentes do lote que já está publicado) */
+  const loteDeAntes = lotesDe(loja.key, 'saida')[0], deAntes = loteDeAntes ? lerLote(loteDeAntes) : null, noPacote = new Set(sep.saida.map(i => i.chave));
+  const esperado = cnpjEsperado(loja, sep.saida.concat(deAntes && deAntes.ok ? deAntes.itens.filter(i => !noPacote.has(i.chave)) : []));
+  const s1 = daLojaOuNao(sep.saida, 'saida', esperado), e1 = daLojaOuNao(sep.entrada, 'entrada', esperado);
+  sep.saida = s1.daLoja; sep.entrada = e1.daLoja;
+  const outroEmitente = s1.fora.concat(e1.fora);
+  if (esperado) anotarOutroEmitente(loja.key, outroEmitente);
+  else if (outroEmitente.length) faltantes.emitente = 'não sei qual é o CNPJ desta loja (vieram notas de empresas diferentes) — ' + outroEmitente.length + ' nota(s) ficaram fora do lote; defina FBS_CNPJ_' + String(loja.key || '').toUpperCase() + ' no Render';
+  if (outroEmitente.length) console.warn(`[fbs-nf][${loja.key}] ${outroEmitente.length} nota(s) fora do lote: ` + outroEmitente.slice(0, 5).map(f => 'NF ' + f.numero + '/' + f.serie + ' ' + f.motivo).join('; '));
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
   const novasSaida = sep.saida.filter(it => it.chave && !jaSaida.has(it.chave));
   const novasEntrada = sep.entrada.filter(it => it.chave && !jaEntrada.has(it.chave));
@@ -790,14 +902,18 @@ async function rodada(loja, opts, avisoPrazo) {
      sem ele, e a falha fica no estado. */
   const escrito = {};
   for (const [tipo, novas, ja] of [['saida', novasSaida, jaSaida], ['entrada', novasEntrada, jaEntrada]]) {
-    if (!novas.length) continue;
     const ult = lotesDe(loja.key, tipo)[0];
     const anterior = ult ? lerLote(ult) : null;
+    // (A241) o lote publicado antes deste conserto pode ter nota de outra empresa: ela não passa pro lote novo — e o lote é refeito sem
+    // ela mesmo sem nota nova (o publicado nunca muda, e a extensão não importa o que tem nota de fora: ver estadoAtual)
+    // (Codex #54) olha o lote INTEIRO: a de fora que já tinha sido marcada continua dentro do ZIP
+    const doAnterior = anterior && anterior.ok ? daLojaOuNao(anterior.itens, tipo, esperado) : { daLoja: [], fora: [] };
+    if (!novas.length && !doAnterior.fora.length) continue;
     if (anterior && !anterior.ok) faltantes.ilegivel.push({ lote: ult, motivo: anterior.erro });
-    const pendAnt = anterior && anterior.ok ? anterior.itens.filter(i => !ja.has(i.chave)) : [];
+    const pendAnt = doAnterior.daLoja.filter(i => !ja.has(i.chave));
     const jaNoLote = new Set(pendAnt.map(i => i.chave));
     const acrescimo = novas.filter(i => !jaNoLote.has(i.chave));
-    if (!acrescimo.length) continue;
+    if (!acrescimo.length && !(doAnterior.fora.length && pendAnt.length)) continue;
     try {
       const nome = publicarLote(loja.key, tipo, pendAnt.concat(acrescimo));
       escrito[tipo] = { nome, qtd: pendAnt.length + acrescimo.length, novas_nesta_rodada: acrescimo.length };
@@ -819,6 +935,7 @@ async function rodada(loja, opts, avisoPrazo) {
     emitente,
     total: { saida: sep.saida.length, entrada: sep.entrada.length, indefinido: sep.indefinido.length },
     novas: { saida: novasSaida.length, entrada: novasEntrada.length },
+    outro_emitente: outroEmitente.length ? outroEmitente : undefined,   // (A241) ficaram fora do lote, com o motivo
     depara_novos: deparaAdd,
     arquivos: escrito
   };
@@ -874,7 +991,7 @@ function limpar(lojaKey) {
    o estado da última rodada (completa/parcial/falha, o que faltou, a última íntegra) e o aviso de prazo vão sempre. */
 function estadoAtual(loja) {
   const rod = lerRodada(loja.key);
-  const base = { ok: true, aviso_prazo: avisoPrazoCnpj(loja), rodada: rod, alerta: alertaDaRodada(rod) };
+  const base = { ok: true, aviso_prazo: avisoPrazoCnpj(loja), rodada: rod, alerta: alertasDaLoja(loja.key, rod) };
   const zSaida = lotesDe(loja.key, 'saida')[0] || null;
   const zEntrada = lotesDe(loja.key, 'entrada')[0] || null;
   // ⚠️ b-tdz2 (Codex, P1): o aviso é calculado aqui (`avisoPrazo` é variável da rotina, não desta função).
@@ -882,16 +999,23 @@ function estadoAtual(loja) {
 
   const imp = lerImportadas(loja.key);   // ilegível = erro (a rota responde 500 dizendo), nunca "nada importado"
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
-  const ilegiveis = [];
-  function novasDoLote(nome, jaSet) {
+  const ilegiveis = [], comNotaDeFora = [];
+  const sabido = cnpjConhecido(loja);
+  function novasDoLote(nome, jaSet, tipo) {
     if (!nome) return { arquivo: null, novas: 0 };
     const l = lerLote(nome);
     if (!l.ok) { ilegiveis.push(l.erro); return { arquivo: null, ilegivel: nome, novas: 0 }; }
-    return { arquivo: nome, novas: l.chaves.filter(c => !jaSet.has(c)).length };
+    /* (A241) o lote de antes do conserto com nota de outra empresa: não é oferecido (importar levaria a nota junto) — a próxima busca
+       publica outro só com as desta. Sem as desta, não há nada a fazer. */
+    const q = sabido ? daLojaOuNao(l.itens, tipo, sabido) : { daLoja: l.itens, fora: [] };   // (Codex #54) o ZIP inteiro, não só o que falta marcar
+    const novas = q.daLoja.filter(i => !jaSet.has(i.chave)).length;
+    if (q.fora.length && novas) { comNotaDeFora.push(nome); return { arquivo: null, novas: 0 }; }
+    return { arquivo: nome, novas };
   }
-  const s = novasDoLote(zSaida, jaSaida);
-  const e = novasDoLote(zEntrada, jaEntrada);
-  const alertas = [base.alerta].concat(ilegiveis.map(x => '🚨 ' + x + ' — não dá pra importar nem dar baixa nele; rode a busca de novo (Ctrl+Alt+S).')).filter(Boolean);
+  const s = novasDoLote(zSaida, jaSaida, 'saida');
+  const e = novasDoLote(zEntrada, jaEntrada, 'entrada');
+  const alertas = [base.alerta].concat(ilegiveis.map(x => '🚨 ' + x + ' — não dá pra importar nem dar baixa nele; rode a busca de novo (Ctrl+Alt+S).'))
+    .concat(comNotaDeFora.length ? ['⚠️ O último lote tem nota de outra empresa e não vai ser importado — rode a busca de novo (Ctrl+Alt+S): ela monta outro só com as desta.'] : []).filter(Boolean);
 
   return Object.assign(base, {
     precisa: (s.novas + e.novas) > 0,
@@ -922,14 +1046,14 @@ module.exports = {
   // ⚠️ b-av5: a rota /fbs/pendentes precisa calcular o aviso por conta
   // propria (ela nao passa pela `rotina`). Sem exportar, ela chamaria uma
   // funcao inexistente — e o painel quebraria em vez de avisar.
-  avisoPrazoCnpj,
+  avisoPrazoCnpj, conselhoDaRecusa,
   cnpjDaLoja, cnpjDaChave,
   lerDePara, acharPorPedido, nfPedidoLoja, reconstruirDePara,
   NF_DIR, rotina, estadoAtual, marcarImportadas, chavesDoZip, caminhoZip, limpar,
-  confirmarLote, lerLote, lotesDe, lerRodada, alertaDaRodada, LOTES_MANTER,
+  confirmarLote, lerLote, lotesDe, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
   lerImportadas, nfEmitente, nfChave, ymdSP,
   // expostos p/ teste
-  separarXmls, fbsGerar, fbsAguardar, fbsBaixar,
+  separarXmls, daLojaOuNao, cnpjEsperado, fbsGerar, fbsAguardar, fbsBaixar,
   // 27/11: a sonda dos tipos (fbs-sonda-tipos.js) mostra o que a rotina pede HOJE — a mesma leitura da env, sem copia
   tiposDoc
 };
