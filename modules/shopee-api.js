@@ -266,7 +266,7 @@ async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {
     const fatia = (motivo) => truncadas.push({ de: new Date(de * 1000).toISOString().slice(0, 10), ate: new Date(ate * 1000).toISOString().slice(0, 10), ini: de, fim: ate, motivo });
     for (let pg = 0; pg < 50; pg++) {               /* teto de segurança: 50 páginas por fatia */
       let lote;
-      try { lote = await _listarPedidosBruto(loja, orderStatus, de, ate, cursor, porAtualizacao); }
+      try { lote = opts.pedirPagina ? await opts.pedirPagina(de, ate, cursor) : await _listarPedidosBruto(loja, orderStatus, de, ate, cursor, porAtualizacao); }   /* (28/12, A269) o indice de rastreio pede por outra porta */
       catch (e) { if (!opts.tolerante) throw e; fatia('falhou: ' + String((e && e.message) || e).slice(0, 120)); break; }
       for (const p of (lote.lista || [])) {
         const sn = typeof p === 'string' ? p : (p && p.order_sn);

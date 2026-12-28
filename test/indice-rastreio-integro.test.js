@@ -31,7 +31,7 @@ const vale = () => global._idxTrackingCancelados.amb;
   deQuem = { P3: 'LOGISTICS_INVALID', P4: null };
   let i = await montar(['P1', 'P2', 'P3', 'P4']);
   assert.deepStrictEqual([chaves(i), i.incompleto, i.total, i.comRemessa, i.nuncaPostaram, i.semDetalhe, i.ultimo_integro_em === i.ts], [['BR0000P1', 'BR0000P2'], [], 4, 2, 2, 0, true], 'o índice inteiro');
-  assert.deepStrictEqual(i.cobertura, { fatias: 5, fatias_lidas: 5, detalhes_pedidos: 4, detalhes_lidos: 4, rastreios_pedidos: 2, rastreios_respondidos: 2, rastreios_nao_consultados: 0 });
+  assert.deepStrictEqual(i.cobertura, { fatias: 4, fatias_lidas: 4, detalhes_pedidos: 4, detalhes_lidos: 4, rastreios_pedidos: 2, rastreios_respondidos: 2, rastreios_nao_consultados: 0 });
   const bomEm = i.ts;
   await new Promise((r) => esperaReal(r, 5));
   /* a Shopee recusa tudo */
@@ -41,7 +41,18 @@ const vale = () => global._idxTrackingCancelados.amb;
   await new Promise((r) => esperaReal(r, 5));
   let n = 0;
   i = await montar([], null, null, () => (++n === 1 ? ok({ order_list: [{ order_sn: 'P5' }], more: false }) : n === 2 ? nega('error_server') : ok({ order_list: [], more: false })));
-  assert.deepStrictEqual([chaves(i), i.ultimo_integro_em, i.cobertura.fatias_lidas], [['BR0000P1', 'BR0000P2', 'BR0000P5'], bomEm, 4], 'uma fatia recusada: o novo soma, o velho fica');
+  assert.deepStrictEqual([chaves(i), i.ultimo_integro_em, i.cobertura.fatias_lidas], [['BR0000P1', 'BR0000P2', 'BR0000P5'], bomEm, 3], 'uma fatia recusada: o novo soma, o velho fica');
+  /* 28/12 (Codex A269): pela data da atualização (a compra antiga cancelada ontem entra), e todas as páginas */
+  { const pedidas = [], antiga = 'P61'; const guarda = vale();
+    i = await montar([], null, null, (u) => { pedidas.push([u.get('time_range_field'), Number(u.get('time_to')) - Number(u.get('time_from')) <= 15 * 86400, u.get('cursor')]);
+      if (pedidas.length > 8) return ok({ order_list: [], more: false });
+      return ok({ order_list: [{ order_sn: pedidas.length === 8 ? antiga : 'Q' + pedidas.length }], more: pedidas.length < 8, next_cursor: 'c' + pedidas.length }); });
+    assert.deepStrictEqual([i.total, !!i.mapa['BR0000' + antiga], i.incompleto, pedidas.every((p) => p[0] === 'update_time' && p[1]), pedidas[1][2]], [8, true, [], true, 'c1'], 'A269: a 8ª página (antes parava na 6ª), pela data da atualização');
+    /* o teto é dito, e o que já se sabia continua */
+    let k = 0; i = await montar([], null, null, () => ok({ order_list: [{ order_sn: 'T' + (k++ % 3) }], more: true, next_cursor: 'c' + k }));
+    assert.ok(/a lista dos cancelados: teto de 50 paginas/.test(i.incompleto.join('|')) && i.mapa['BR0000' + antiga] && i.cobertura.fatias_lidas === 0, i.incompleto.join('|'));
+    i = await montar([], null, null, () => ok({ order_list: [], more: true })); assert.ok(/tem mais sem cursor/.test(i.incompleto.join('|')));
+    global._idxTrackingCancelados.amb = guarda; }
   /* a rede cai na lista e no detalhe: não estoura */
   i = await montar([], null, null, () => new Error('socket hang up'));
   assert.ok(/lista dos cancelados: rede \/ socket hang up/.test(i.incompleto.join('|')) && chaves(i).length === 3, 'a queda da rede é "não li": ' + i.incompleto.join(' | '));
@@ -87,7 +98,7 @@ const vale = () => global._idxTrackingCancelados.amb;
     let r = await bipe('BR11112222');
     assert.deepStrictEqual([r.st, r.j.encontrado, r.j.devolucao.order_sn, r.j.devolucao.itens[0].qtd], [200, true, 'V1', 2]);
     r = await bipe('BR99998888');
-    assert.deepStrictEqual([r.st, r.j.encontrado, r.j.indice.cobertura.fatias_lidas], [200, false, 5], 'com o índice inteiro, "não está" é resposta');
+    assert.deepStrictEqual([r.st, r.j.encontrado, r.j.indice.cobertura.fatias_lidas], [200, false, 4], 'com o índice inteiro, "não está" é resposta');
     cenario({ [LISTA]: [recusado], [DET]: [recusado], [TRK]: [recusado] });
     r = await bipe('BR11112222', '&refresh=1');
     assert.deepStrictEqual([r.st, r.j.encontrado, r.j.devolucao && r.j.devolucao.order_sn], [200, true, 'V1'], 'A268 na rota: a Shopee recusando tudo, o pacote continua achado');

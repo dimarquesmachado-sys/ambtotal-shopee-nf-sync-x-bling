@@ -539,6 +539,8 @@ app.get('/:loja/interno/shopee-raw', resolverLoja, async (req, res) => {
 //   -> { ok, sn, anotada, ja_tinha }  ou  { ok:false, etapa, erro }
 // A Shopee guarda UMA nota por pedido e o set_note SUBSTITUI a que existe: a nota que ja estiver la e mantida e o OK
 // vai no fim. Ja tendo o mesmo texto, nao repete. Sem conseguir LER a nota atual, nao escreve (apagaria a do vendedor).
+// 28/12/2026 (Codex A263): "nao veio o campo" tambem e nao conseguir ler. Vazia so e a que a Shopee diz que esta vazia (note: "", ou a hora
+// da ultima observacao zerada); sem o campo, le de novo uma vez, e se ele nao vier nao escreve.
 const NOTA_MAX = 500;
 // Codex #33: duas chamadas pro MESMO pedido ao mesmo tempo leriam a mesma nota e a ultima gravacao apagaria a outra.
 // Le-altera-grava roda em fila por loja+pedido (as de pedidos diferentes seguem em paralelo).
@@ -563,12 +565,19 @@ app.post('/:loja/interno/nota-pedido', resolverLoja, async (req, res) => {
 });
 async function _anotarNoPedido(loja, sn, nota) {
   try {
-    const rd = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_detail', 'GET', null,
-      `order_sn_list=${encodeURIComponent(sn)}&response_optional_fields=note`);
-    const lista = rd && rd.ok && rd.data && rd.data.response && Array.isArray(rd.data.response.order_list) ? rd.data.response.order_list : null;
-    const ped = lista ? lista.find((o) => o && String(o.order_sn || '').toUpperCase() === sn) : null;
-    if (!ped) return { ok: false, etapa: 'pedido', erro: rd && rd.ok ? 'a Shopee nao devolveu esse pedido' : 'a Shopee nao respondeu a leitura do pedido' + (rd && rd.data && rd.data.message ? ' (' + String(rd.data.message).slice(0, 120) + ')' : '') };
-    const atual = String(ped.note == null ? '' : ped.note).replace(/\s+/g, ' ').trim();
+    const leNota = (p) => ('note' in p ? String(p.note == null ? '' : p.note) : 'note_update_time' in p && !Number(p.note_update_time) ? '' : null);
+    let ped = null, lida = null;
+    for (let vez = 1; vez <= 2 && lida === null; vez++) {
+      if (vez > 1) await new Promise((r) => setTimeout(r, 1000));
+      const rd = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_detail', 'GET', null,
+        `order_sn_list=${encodeURIComponent(sn)}&response_optional_fields=note,note_update_time`);
+      const lista = rd && rd.ok && rd.data && rd.data.response && Array.isArray(rd.data.response.order_list) ? rd.data.response.order_list : null;
+      ped = lista ? lista.find((o) => o && String(o.order_sn || '').toUpperCase() === sn) : null;
+      if (!ped) return { ok: false, etapa: 'pedido', erro: rd && rd.ok ? 'a Shopee nao devolveu esse pedido' : 'a Shopee nao respondeu a leitura do pedido' + (rd && rd.data && rd.data.message ? ' (' + String(rd.data.message).slice(0, 120) + ')' : '') };
+      lida = leNota(ped);
+    }
+    if (lida === null) return { ok: false, etapa: 'leitura', erro: 'a Shopee nao disse se o pedido ja tem observacao - nao escrevi, pra nao apagar a que estiver la' };
+    const atual = lida.replace(/\s+/g, ' ').trim();
     if (atual.includes(nota)) return { ok: true, sn, anotada: false, ja_tinha: true };
     const nova = atual ? atual + ' | ' + nota : nota;
     if (nova.length > NOTA_MAX) return { ok: false, etapa: 'nota_cheia', erro: 'a observacao do pedido na Shopee ja esta cheia - nao apaguei nada' };
@@ -850,6 +859,9 @@ app.get('/:loja/oauth/callback-shopee', resolverLoja, async (req, res) => {
 const _confNf = require('./modules/shopee-nf-conferencia');
 const _consDev = require('./modules/shopee-consulta-devolucao');
 const construirIndiceTracking = _consDev.construirIndiceTracking;
+const _listaDev = require('./modules/shopee-lista-devolucoes');
+/* a lista que nao foi lida inteira diz isso: quem nao achar nela nao pode concluir que nao existe */
+const _avisoDaLista = (g) => (g.incompleto.length ? { incompleto: g.incompleto, aviso: 'a lista de devolucoes nao foi lida inteira: ' + g.incompleto.join(' | ') } : {});
 
 // Pre-aquecimento do indice: boot (45s) + a cada 25min. Lojas via env
 // TRACKING_PREWARM_LOJAS (padrao: good). Silencioso e a prova de falha.
@@ -872,10 +884,9 @@ setInterval(_preAquecerIndices, 25 * 60 * 1000);
 // INTERNO (v1.6): lista as DEVOLUCOES/RETURNS da loja pro sistema
 // GOOD Devolucoes casar a etiqueta bipada (tracking/return_sn/order_sn).
 // Protegida por header x-internal-key (= env INTERNAL_KEY).
-// Cache em memoria 10 min por loja. ?refresh=1 forca. ?bruto=1 devolve a
+// Cache em memoria 10 min por loja, com o periodo que ele cobre (modules/shopee-lista-devolucoes.js). ?refresh=1 forca. ?bruto=1 devolve a
 // resposta crua da Shopee (1a pagina) pra depurar nomes de campos.
 // =============================================================================
-const _cacheDevolucoesLoja = {};
 // 29/10: transporte de cada devolucao aberta (vem do get_return_detail), por loja: return_sn -> { upd, ... }
 const _cacheDetalheDevLoja = {};
 
@@ -1244,7 +1255,8 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
         update_time: ped.update_time || null,
         itens: itensBase.map(i => ({
           nome: i.item_name || null,
-          sku: i.item_sku || i.model_sku || null,
+          sku: i.model_sku || i.item_sku || null,   // (28/12, Codex A274) a variacao vendida; o cadastro pai so se nao vier
+          sku_pai: i.item_sku || null,
           qtd: i.cancelled_qty || i.returned_qty || i.model_quantity_purchased || 1,
         })),
       };
@@ -1334,78 +1346,22 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
       const alvo = String(req.query.procurar).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       const diasP = Math.min(180, parseInt(req.query.dias, 10) || 150);
       const ateP = Math.floor(Date.now() / 1000);
-      const FATIA_P = 14 * 86400;
-      const achados = [];
-      let total = 0;
-      let fim = ateP;
-      let base = 0;
       const norm = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      while (fim > ateP - diasP * 86400) {
-        const ini = Math.max(ateP - diasP * 86400, fim - FATIA_P);
-        for (let idx = 0; idx <= 6; idx++) {
-          await new Promise(s => setTimeout(s, 250));
-          const r = await shopee.shopeeApiCall(loja, '/api/v2/returns/get_return_list', 'GET', null,
-            `page_no=${base + idx}&page_size=100&create_time_from=${ini}&create_time_to=${fim}`);
-          if (!r.ok) {
-            if (idx === 0 && base === 0 && /page/i.test(JSON.stringify(r.data || {}))) { base = 1; idx = -1; continue; }
-            break;
-          }
-          const lista = r.data?.response?.return || [];
-          total += lista.length;
-          for (const d of lista) {
-            if ([d.return_sn, d.order_sn, d.tracking_number].some(v => norm(v) === alvo || norm(v).includes(alvo))) {
-              achados.push({ return_sn: d.return_sn, order_sn: d.order_sn, tracking_number: d.tracking_number, status: d.status, fatia: new Date(ini * 1000).toISOString().slice(0, 10) + '..' + new Date(fim * 1000).toISOString().slice(0, 10) });
-            }
-          }
-          if (!r.data?.response?.more || lista.length === 0) break;
-        }
-        fim = ini - 1;
-      }
+      const lidaP = await _listaDev.lerDevolucoes(loja, ateP - diasP * 86400, ateP);   // (28/12, A271) todas as paginas; o que nao deu pra ler vai dito
+      const total = lidaP.lista.length;
+      const achados = lidaP.lista.filter((d) => [d.return_sn, d.order_sn, d.tracking_number].some(v => norm(v) === alvo || norm(v).includes(alvo)))
+        .map((d) => ({ return_sn: d.return_sn, order_sn: d.order_sn, tracking_number: d.tracking_number, status: d.status, aberta_em: d.create_time ? new Date(d.create_time * 1000).toISOString().slice(0, 10) : null }));
+      if (!achados.length && lidaP.cortes.length) return res.status(502).json({ ok: false, indisponivel: true, alvo, dias: diasP, total_devolucoes_varridas: total, erro: 'nao li a lista inteira: ' + lidaP.cortes.join(' | ') });
       return res.json({ ok: true, alvo, dias: diasP, total_devolucoes_varridas: total, achados, encontrado: achados.length > 0 });
     }
 
-    const cache = _cacheDevolucoesLoja[loja.key];
-    if (req.query.refresh !== '1' && cache && (Date.now() - cache.ts) < 10 * 60 * 1000) {
-      return res.json({ ok: true, cache: true, qtd: cache.dados.length, devolucoes: cache.dados });
-    }
+    const pronta = req.query.refresh === '1' ? null : _listaDev.guardada(loja.key, de);
+    if (pronta) return res.json(Object.assign({ ok: true, cache: true, qtd: pronta.dados.length, devolucoes: pronta.dados }, _avisoDaLista(pronta)));
 
-    const todos = [];
-    let fimFatia = ate;
-    let basePagina = 0; // v1.6.4: get_return_list pagina do 0 em varias contas; detecta sozinho
-    let primeiraCrua = null; // amostra pro auto-diagnostico quando vier vazio
-    while (fimFatia > de) {
-      const iniFatia = Math.max(de, fimFatia - FATIA);
-      for (let idx = 0; idx <= 6; idx++) {
-        const pagina = basePagina + idx;
-        await new Promise(s => setTimeout(s, 250));
-        const r = await shopee.shopeeApiCall(loja, '/api/v2/returns/get_return_list', 'GET', null,
-          `page_no=${pagina}&page_size=100&create_time_from=${iniFatia}&create_time_to=${fimFatia}`);
-        if (!r.ok) {
-          const msg = JSON.stringify(r.data || {});
-          if (idx === 0 && basePagina === 0 && /page/i.test(msg)) {
-            // API desta conta e 1-based: ajusta e repete a fatia
-            basePagina = 1;
-            idx = -1;
-            continue;
-          }
-          return res.status(502).json({ ok: false, erro: 'Shopee get_return_list: ' + msg.slice(0, 400) });
-        }
-        if (!primeiraCrua) primeiraCrua = r.data;
-        const lista = r.data?.response?.return || [];
-        todos.push(...lista);
-        if (!r.data?.response?.more || lista.length === 0) break;
-      }
-      fimFatia = iniFatia - 1; // proxima fatia (mais antiga), sem sobrepor
-    }
-
-    // dedup de fronteira (garantia)
-    const _vistos = new Set();
-    const unicos = todos.filter(d => {
-      const k = d.return_sn || d.order_sn || JSON.stringify(d).slice(0, 60);
-      if (_vistos.has(k)) return false;
-      _vistos.add(k);
-      return true;
-    });
+    /* 28/12/2026 (Codex A270, A271): um leitor so, com todas as paginas, e a lista guardada sabe de quantos dias ela e */
+    const lida = await _listaDev.lerDevolucoes(loja, de, ate, { parar: true });
+    if (lida.falhou) return res.status(502).json({ ok: false, erro: 'Shopee get_return_list: ' + lida.falhou.slice(0, 400) });
+    const unicos = lida.lista, basePagina = lida.base, primeiraCrua = lida.crua;
 
     // 29/10: a lista passa adiante a solucao (so reembolso x retorno) e os prazos, e as devolucoes ABERTAS ganham o
     // transporte pelo detalhe (a lista da Shopee nao traz) — modules/shopee-devolucoes-detalhe.js. Inclui a cacada do
@@ -1416,6 +1372,7 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
     const _hid = await _detDev.hidratar(dados, {
       cache: _cacheDetalheDevLoja[loja.key],
       max: 40,
+      podar: !_listaDev.cobre(loja.key, de),   // (a consulta de poucos dias nao joga fora o detalhe das outras)
       buscarDetalhe: async (sn) => {
         const rd = await shopee.shopeeApiCall(loja, '/api/v2/returns/get_return_detail', 'GET', null,
           `return_sn=${encodeURIComponent(sn)}`);
@@ -1424,9 +1381,9 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
     });
     console.log(`[interno/devolucoes][${loja.key}] detalhe: ${_hid.chamadas} consultado(s), ${_hid.do_cache} do cache,`
       + ` ${_hid.sem_resposta} sem resposta, ${_hid.adiadas} pra proxima atualizacao`);
-    _cacheDevolucoesLoja[loja.key] = { ts: Date.now(), dados };
-    console.log(`[interno/devolucoes][${loja.key}] ${dados.length} devolucoes (${dias}d, base pag ${basePagina})`);
-    const resposta = { ok: true, cache: false, qtd: dados.length, devolucoes: dados };
+    const vigente = _listaDev.guardar(loja.key, { de, dados, incompleto: lida.cortes });
+    console.log(`[interno/devolucoes][${loja.key}] ${vigente.dados.length} devolucoes (${dias}d, base pag ${basePagina})` + (lida.cortes.length ? ' — INCOMPLETA: ' + lida.cortes.join(' | ') : ''));
+    const resposta = Object.assign({ ok: true, cache: false, qtd: vigente.dados.length, devolucoes: vigente.dados }, _avisoDaLista(vigente));
     if (dados.length === 0 && primeiraCrua) {
       // Auto-diagnostico: mostra a resposta CRUA da Shopee pra revelar
       // nomes de campos diferentes do esperado
@@ -1736,35 +1693,12 @@ app.get('/:loja/devolucao', resolverLoja, async (req, res) => {
   const passos = [];
   const agora = Math.floor(Date.now() / 1000);
 
-  // helper: extrai a lista de devolucoes de qualquer formato que a Shopee use
-  const extrairLista = (data) => {
-    const r = (data && data.response) || {};
-    return r.return || r.return_list || r.list || (Array.isArray(r) ? r : []) || [];
-  };
-
   try {
-    // 1) LISTAR devolucoes — a Shopee LIMITA a janela a 15 DIAS por chamada.
-    //    Varremos pra tras em fatias de 15d ate cobrir ?dias (default 60, max 120),
-    //    juntando tudo. Mesmo padrao que o servico ja usa pros cancelados.
-    const FATIA = 15 * 86400;
-    let lista = [], listErro = null, cruPrimeira = null;
-    let fim = agora;
-    let fatias = 0;
-    while (fim > agora - dias * 86400 && fatias < 9) {
-      const ini = Math.max(agora - dias * 86400, fim - FATIA + 1);
-      try {
-        const rl = await shopee.shopeeApiCall(req.loja, '/api/v2/returns/get_return_list', 'GET', null,
-          `page_no=0&page_size=100&create_time_from=${ini}&create_time_to=${fim}`);
-        if (fatias === 0) cruPrimeira = rl.data;
-        const parte = extrairLista(rl.data);
-        if (Array.isArray(parte)) lista = lista.concat(parte);
-        if (rl.data && rl.data.error && !listErro) listErro = rl.data.error + ' / ' + (rl.data.message || '');
-        // (A267) so a 1a pagina de cada fatia e lida: fatia cortada = a lista NAO foi lida inteira (a devolucao pode estar no resto)
-        if (!listErro && _consDev.listaCortada(rl.data, parte)) listErro = 'a lista veio cortada (mais de 100 devolucoes num trecho de 15 dias; so a 1a pagina e lida)';
-      } catch (e) { if (!listErro) listErro = String(e.message || e).slice(0, 160); }
-      fim = ini - 1;
-      fatias++;
-    }
+    // 1) LISTAR devolucoes, de tras pra frente, em trechos (a Shopee limita a janela a 15 dias), cobrindo ?dias (padrao 60, max 120).
+    //    28/12/2026 (Codex A271): TODAS as paginas de cada trecho (so a 1a era lida). O trecho que nao deu pra ler inteiro vai em
+    //    `listErro`: a devolucao pode estar nele, e "nao tem devolucao" so e dito com a lista inteira.
+    const lida = await _listaDev.lerDevolucoes(req.loja, agora - dias * 86400, agora, { pausaMs: 0 });
+    const lista = lida.lista, fatias = lida.fatias, listErro = lida.cortes.length ? lida.cortes.join(' | ') : null, cruPrimeira = lida.crua;
     passos.push({ passo: 'get_return_list', fatias, itens: Array.isArray(lista) ? lista.length : 0, erro: listErro, cru: diag ? cruPrimeira : undefined });
 
     if (req.query.listar) {

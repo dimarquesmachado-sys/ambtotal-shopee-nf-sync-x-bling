@@ -42,16 +42,6 @@ function lerPedido(ro, osn) {
   return { tipo: 'pedido', ped };
 }
 
-/* A fatia da lista de devolucoes veio CORTADA? (so a 1a pagina de cada fatia e lida.) Quem manda e o `more` da Shopee:
-   true = tem mais; false = acabou, mesmo com a pagina cheia (Codex #49: 100 exatas com `more: false` e fatia INTEIRA).
-   So sem o `more` na resposta a pagina cheia (100) conta como "pode ter mais". */
-function listaCortada(data, parte) {
-  const more = data && data.response && data.response.more;
-  if (more === true) return true;
-  if (more === false) return false;
-  return Array.isArray(parte) && parte.length >= 100;
-}
-
 /* A CHEGADA (a rota /:loja/devolucao): com o que as etapas devolveram, diz se da pra afirmar alguma coisa.
    null = pode responder; senao { etapa, erro } = indisponivel. */
 function falhaDaChegada({ listErro, achado, returnSn, detErro, detalhe }) {
@@ -172,34 +162,27 @@ function estadoDizQueChegou(estado) { return TERMINOU.test(String(estado || '').
 async function construirIndiceTracking(loja, diasIdx = 60) {
   const _t0 = Date.now();
   const agora = Math.floor(Date.now() / 1000);
-  const FATIA_T = 14 * 86400;
   const detalhesPorSn = {};
   const incompleto = [];            // (A267) o que NAO deu pra ler: com isto, "nao esta no indice" nao e "nao existe"
   const cobertura = { fatias: 0, fatias_lidas: 0, detalhes_pedidos: 0, detalhes_lidos: 0, rastreios_pedidos: 0, rastreios_respondidos: 0, rastreios_nao_consultados: 0 };   // (A268)
   const pedir = async (ep, q) => { try { return await shopee.shopeeApiCall(loja, ep, 'GET', null, q); } catch (e) { return { ok: false, data: { error: 'rede', message: String((e && e.message) || e).slice(0, 120) } }; } };
   const semRastreioPorErro = {};    // (A267) codigo do erro da Shopee -> quantos pedidos ficaram sem rastreio por ele
-  let fimT = agora;
-  // 1) lista pedidos CANCELLED em fatias de 14d
-  while (fimT > agora - diasIdx * 86400) {
-    const iniT = Math.max(agora - diasIdx * 86400, fimT - FATIA_T);
-    let cursor = '';
-    const antesDaFatia = incompleto.length;
-    cobertura.fatias++;
-    for (let pg = 0; pg < 6; pg++) {
-      await new Promise(s => setTimeout(s, 250));
-      const rl = await pedir('/api/v2/order/get_order_list',
-        `time_range_field=create_time&time_from=${iniT}&time_to=${fimT}&page_size=100&order_status=CANCELLED${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      if (!rl.ok) { incompleto.push('a lista dos cancelados: ' + erroDaShopee(rl.data)); break; }
-      if (!Array.isArray(rl.data?.response?.order_list)) { incompleto.push('a lista dos cancelados: resposta sem a lista'); break; }
-      for (const o of rl.data.response.order_list) detalhesPorSn[o.order_sn] = null;
-      if (!rl.data?.response?.more) break;
-      cursor = rl.data?.response?.next_cursor || '';
-      if (!cursor) { incompleto.push('a lista dos cancelados: a Shopee disse que tem mais e nao mandou o cursor'); break; }
-      if (pg === 5) incompleto.push('a lista dos cancelados: mais de 600 num trecho de 14 dias (li so os 600 primeiros)');
-    }
-    if (incompleto.length === antesDaFatia) cobertura.fatias_lidas++;
-    fimT = iniT - 1;
-  }
+  /* 1) os pedidos CANCELADOS no periodo. 28/12/2026 (Codex A269: "Índice de insucesso usa outra data e outro teto para os mesmos cancelamentos"):
+     era pela data da COMPRA e ate 600 por trecho — a compra de 61 dias atras cancelada ontem nao entrava, e o pacote dela chegava "nao e
+     Shopee". Agora e a mesma listagem da varredura de cancelados: pela data da ATUALIZACAO, todas as paginas, e dizendo o que nao leu. */
+  const cancelados = await shopee.listarPedidosPorStatus(loja, 'CANCELLED', diasIdx, { fim: agora, tolerante: true, pedirPagina: async (de, ate, cursor) => {
+    await new Promise(s => setTimeout(s, 250));
+    const rl = await pedir('/api/v2/order/get_order_list',
+      `time_range_field=update_time&time_from=${de}&time_to=${ate}&page_size=100&order_status=CANCELLED${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+    if (!rl.ok) throw new Error(erroDaShopee(rl.data));
+    if (!Array.isArray(rl.data?.response?.order_list)) throw new Error('resposta sem a lista');
+    return { lista: rl.data.response.order_list, more: !!rl.data.response.more, cursor: rl.data.response.next_cursor || '' };
+  } });
+  for (const o of cancelados) detalhesPorSn[o.order_sn] = null;
+  const cortados = cancelados.truncado || [];
+  for (const c of cortados) incompleto.push('a lista dos cancelados: ' + String(c.motivo).replace(/^falhou: /, ''));
+  cobertura.fatias = Math.ceil(diasIdx / 15);
+  cobertura.fatias_lidas = cobertura.fatias - new Set(cortados.map((c) => c.ini)).size;
   // 2) detail em lotes de 50 - so pra montar itens (item_list/status).
   // NOTA (v2.2.5): confirmado via JSON cru que pedidos CANCELADOS por
   // insucesso NAO trazem tracking no package_list (so package_number,
@@ -309,4 +292,4 @@ function publicarIndice(anterior, novo, comecouEm) {
   return novo;
 }
 
-module.exports = { publicarIndice, construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee, escolherDevolucao, donaDoDetalhe, horaDaChegada, estadoDizQueChegou };
+module.exports = { publicarIndice, construirIndiceTracking, lerPedido, falhaDaChegada, falhaDeAcesso, erroDaShopee, escolherDevolucao, donaDoDetalhe, horaDaChegada, estadoDizQueChegou };
