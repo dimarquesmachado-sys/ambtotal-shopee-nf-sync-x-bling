@@ -486,7 +486,9 @@ function separarXmls(bufsZip) {
 
 function montarZip(itens) {
   const out = new AdmZip();
-  itens.forEach(it => out.addFile(it.nome, it.dados));
+  /* 28/12/2026 (Codex A242): o nome vem da CHAVE. Com o nome que a Shopee deu, duas notas diferentes chamadas "item.xml" (uma em cada ZIP dela)
+     viravam uma so aqui: a segunda entrava por cima da primeira, e o resumo dizia duas. */
+  itens.forEach(it => out.addFile(it.chave ? 'NFe' + it.chave + '.xml' : it.nome, it.dados));
   return out.toBuffer();
 }
 
@@ -619,10 +621,18 @@ function lerImportadas(lojaKey) {
   }
   return { quando: j.quando || null, saida: Array.isArray(j.saida) ? j.saida : [], entrada: Array.isArray(j.entrada) ? j.entrada : [] };
 }
+/* 28/12/2026 (Codex A243): o arquivo guardava as 5.000 ULTIMAS registradas, sem olhar a data: numa loja com mais que isso na janela da
+   busca, as cortadas voltavam como novas em toda rodada. Agora so sai a VELHA — emitida ha mais de 13 meses (o ano e o mes estao na
+   chave), bem alem do que se busca —, e so quando a lista passa do tamanho. Chave que nao se le fica. */
+const IMPORTADAS_MAX = 5000, IMPORTADAS_MESES = 13;
+function semAsVelhas(chaves, agora = new Date(Date.now())) {
+  if (chaves.length <= IMPORTADAS_MAX) return chaves;
+  const corte = (agora.getUTCFullYear() - 2000) * 12 + agora.getUTCMonth() - IMPORTADAS_MESES;
+  return chaves.filter(c => { const m = /^\d{2}(\d{2})(0[1-9]|1[0-2])\d{38}$/.exec(String(c)); return !m || Number(m[1]) * 12 + Number(m[2]) - 1 >= corte; });
+}
 function gravarImportadas(lojaKey, reg) {
   ensureDir(NF_DIR);
-  if (reg.saida.length > 5000) reg.saida = reg.saida.slice(-5000);
-  if (reg.entrada.length > 5000) reg.entrada = reg.entrada.slice(-5000);
+  reg.saida = semAsVelhas(reg.saida); reg.entrada = semAsVelhas(reg.entrada);
   const arq = arqImportadas(lojaKey);
   try {
     fs.writeFileSync(arq + '.tmp', JSON.stringify(reg));
@@ -649,7 +659,62 @@ function lotesDe(lojaKey, tipo) {
   let nomes = [];
   try { nomes = fs.readdirSync(NF_DIR); } catch (e) { return []; }
   const re = RE_LOTE(lojaKey, tipo);
-  return nomes.filter(n => re.test(n)).sort((a, b) => versaoDoLote(b) - versaoDoLote(a) || (b < a ? -1 : b > a ? 1 : 0));
+  return nomes.filter(n => re.test(n)).sort((a, b) => versaoDoLote(b) - versaoDoLote(a) || (parteDoLote(a) || { i: 0 }).i - (parteDoLote(b) || { i: 0 }).i || (b < a ? -1 : b > a ? 1 : 0));
+}
+/* ── O LOTE EM PARTES (28/12/2026, Codex A244: "O lote pode ultrapassar o limite que a extensao aceita") ──────
+   O importador do Bling recusa ZIP com mais de 3 MB, e a extensao nem tenta. O lote saia inteiro: passou disso, NENHUMA nota entrava, e a
+   busca seguinte so aumentava o lote. Agora a publicacao que nao cabe sai em PARTES da mesma versao (<loja>-saida-v<versao>-1de3x….zip),
+   cada uma dentro do limite; a extensao continua vendo um ZIP por vez (estadoAtual oferece a 1a que ainda tem pendente), e cada parte e
+   confirmada sozinha. Versao com parte faltando (o servico caiu no meio da publicacao) nao vale: vale a anterior. */
+const LOTE_MAX_BYTES = Math.max(100000, Number(process.env.FBS_NF_LOTE_MAX_BYTES || 2900000));
+function parteDoLote(nome) { const m = /-v\d+-(\d+)de(\d+)x([0-9a-z]+)\.zip$/.exec(nome); return m ? { i: Number(m[1]), n: Number(m[2]), serie: m[3] } : null; }
+/* os arquivos do ultimo lote publicado, na ordem ([] = nenhum) */
+function ultimoLote(lojaKey, tipo) {
+  const todos = lotesDe(lojaKey, tipo);
+  for (const versao of new Set(todos.map(versaoDoLote))) {
+    const dela = todos.filter(n => versaoDoLote(n) === versao), p = parteDoLote(dela[0]);
+    if (!p) return [dela[0]];
+    const partes = dela.filter(n => (parteDoLote(n) || {}).serie === p.serie);
+    if (partes.length === p.n) return partes;
+  }
+  return [];
+}
+function tamanhoDoLote(nome) { try { return fs.statSync(path.join(NF_DIR, nome)).size; } catch (e) { return 0; } }
+/* as notas do ultimo lote inteiro. A parte que nao se le nao leva as outras junto. → { nomes, itens, erros: [{ lote, motivo }], grande } */
+function lerUltimoLote(lojaKey, tipo) {
+  const r = { nomes: ultimoLote(lojaKey, tipo), itens: [], erros: [], grande: false };
+  for (const nome of r.nomes) {
+    const l = lerLote(nome);
+    if (!l.ok) { r.erros.push({ lote: nome, motivo: l.erro }); continue; }
+    r.itens.push(...l.itens);
+    if (l.itens.length > 1 && tamanhoDoLote(nome) > LOTE_MAX_BYTES) r.grande = true;   // (publicado antes de existirem as partes)
+  }
+  return r;
+}
+/* o lote grande publicado antes de existirem as partes: refeito em partes com o que falta importar. Nao depende do que a Shopee devolve — a
+   busca sem nenhuma nota no periodo tambem o destrava (Codex #59) */
+function dividirOGrande(loja, faltantes) {
+  for (const tipo of ['saida', 'entrada']) {
+    try {
+      const l = lerUltimoLote(loja.key, tipo);
+      if (!l.grande) continue;
+      const ja = new Set(lerImportadas(loja.key)[tipo]), sabido = cnpjConhecido(loja);
+      const faltam = (sabido ? daLojaOuNao(l.itens, tipo, sabido).daLoja : l.itens).filter(i => !ja.has(i.chave));
+      if (faltam.length) { faltantes.ilegivel.push(...l.erros); publicarLote(loja.key, tipo, faltam); }
+    } catch (e) { faltantes.publicar = e.message; console.error(`[fbs-nf][${loja.key}] ${e.message}`); }
+  }
+}
+/* o que falta importar do ultimo lote inteiro, e o que nele nao se le — pro raio-x (o estadoAtual diz so a parte que a extensao importa AGORA) */
+function pendentesDoUltimoLote(loja, tipo) {
+  const l = lerUltimoLote(loja.key, tipo), ja = new Set(lerImportadas(loja.key)[tipo]), sabido = cnpjConhecido(loja);
+  const daLoja = sabido ? daLojaOuNao(l.itens, tipo, sabido).daLoja : l.itens;
+  return { nomes: l.nomes, total: l.itens.length, ja_marcadas: l.itens.filter(i => ja.has(i.chave)).length, pendentes: daLoja.filter(i => !ja.has(i.chave)).map(i => i.chave), ilegiveis: l.erros.map(x => x.lote) };
+}
+/* corta no meio ate caber. A nota que sozinha nao cabe fica na parte dela, por ultimo. → [{ itens, buf }] */
+function dividirEmPartes(itens) {
+  const corta = (l) => { const buf = montarZip(l); if (buf.length <= LOTE_MAX_BYTES || l.length < 2) return [{ itens: l, buf }]; const m = Math.ceil(l.length / 2); return corta(l.slice(0, m)).concat(corta(l.slice(m))); };
+  const partes = corta(itens), cabe = (p) => p.buf.length <= LOTE_MAX_BYTES;
+  return partes.filter(cabe).concat(partes.filter(p => !cabe(p)));
 }
 /* lê um lote INTEIRO: as notas (nome, dados, chave). Qualquer parte ilegível = lote ilegível (não dá pra saber o que ele tem,
    então não se confirma nem se conta como "em dia"). Lote que não existe = expirado. */
@@ -670,25 +735,30 @@ function lerLote(nomeArquivo) {
   if (!itens.length) return { ok: false, ilegivel: true, erro: 'o lote ' + nomeArquivo + ' não tem nenhuma nota legível' };
   return { ok: true, itens, chaves: itens.map(i => i.chave) };
 }
-/* publica um lote novo: grava num temporário, RELÊ e confere as chaves, e só então renomeia pro nome final. */
+/* publica um lote novo: grava num temporário, RELÊ e confere as chaves, e só então renomeia pro nome final. → os arquivos (mais de um = partes) */
 function publicarLote(lojaKey, tipo, itens) {
   ensureDir(NF_DIR);
-  const nome = lojaKey + '-' + tipo + '-v' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.zip';
-  const final = path.join(NF_DIR, nome), tmp = final + '.tmp';
+  const partes = dividirEmPartes(itens), serie = Math.random().toString(36).slice(2, 8), base = lojaKey + '-' + tipo + '-v' + Date.now() + '-';
+  const nomes = partes.map((p, i) => base + (partes.length > 1 ? (i + 1) + 'de' + partes.length + 'x' : '') + serie + '.zip');
+  const caminhos = nomes.map(n => path.join(NF_DIR, n));
   try {
-    fs.writeFileSync(tmp, montarZip(itens));
-    let conf = null;
-    try { conf = new AdmZip(fs.readFileSync(tmp)).getEntries().filter(e => !e.isDirectory).map(e => nfChave(e.getData(), e.entryName)); } catch (e) { conf = null; }
-    const esperadas = itens.map(i => i.chave).sort().join(',');
-    if (!conf || conf.slice().sort().join(',') !== esperadas) throw new Error('o ZIP gravado não confere na releitura');
-    fs.renameSync(tmp, final);
+    partes.forEach((p, i) => {
+      const tmp = caminhos[i] + '.tmp';
+      fs.writeFileSync(tmp, p.buf);
+      let conf = null;
+      try { conf = new AdmZip(fs.readFileSync(tmp)).getEntries().filter(e => !e.isDirectory).map(e => nfChave(e.getData(), e.entryName)); } catch (e) { conf = null; }
+      const esperadas = p.itens.map(x => x.chave).sort().join(',');
+      if (!conf || conf.slice().sort().join(',') !== esperadas) throw new Error('o ZIP gravado não confere na releitura');
+    });
+    caminhos.forEach(c => fs.renameSync(c + '.tmp', c));
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch (e2) {}
+    for (const c of caminhos) for (const x of [c + '.tmp', c]) { try { fs.unlinkSync(x); } catch (e2) {} }
     const err = new Error('não consegui publicar o lote de ' + tipo + ' (' + String(e.message || e).slice(0, 140) + ') — o lote anterior continua valendo'); err.naoPublicou = true; throw err;
   }
   // os mais velhos que LOTES_MANTER saem (a extensão que baixou um deles recebe "confira de novo")
-  for (const velho of lotesDe(lojaKey, tipo).slice(LOTES_MANTER)) { try { fs.unlinkSync(path.join(NF_DIR, velho)); } catch (e) {} }
-  return nome;
+  const todos = lotesDe(lojaKey, tipo), ficam = new Set([...new Set(todos.map(versaoDoLote))].slice(0, LOTES_MANTER));
+  for (const velho of todos.filter(n => !ficam.has(versaoDoLote(n)))) { try { fs.unlinkSync(path.join(NF_DIR, velho)); } catch (e) {} }
+  return nomes;
 }
 
 /* ── ESTADO DA RODADA (16/12/2026, Codex A246) ────────────────────────────────
@@ -793,6 +863,8 @@ async function rodada(loja, opts, avisoPrazo) {
   const faltantes = { gerar: [], tarefas_erro: [], processando: [], consulta: 0, download: [], ilegivel: [], publicar: null, emitente: null };
   const fechar = (baixouAlgo) => { const rod = gravarRodada(loja.key, estadoDaRodada(faltantes, baixouAlgo), faltantes); return { rodada: rod, alerta: alertasDaLoja(loja.key, rod) }; };
 
+  dividirOGrande(loja, faltantes);   // (28/12, A244)
+
   // etapa 1: gera tarefas de cada tipo de documento pedido
   let requestIds = [];
   const errosGerar = [];   /* Codex #18 r2: recusa na geração também ensina */
@@ -880,8 +952,8 @@ async function rodada(loja, opts, avisoPrazo) {
   const imp = lerImportadas(loja.key);
   /* (Codex A241) só as notas desta empresa seguem: o lote, o de-para e o CNPJ aprendido saem delas */
   /* (a dedução, quando precisa, olha também as pendentes do lote que já está publicado) */
-  const loteDeAntes = lotesDe(loja.key, 'saida')[0], deAntes = loteDeAntes ? lerLote(loteDeAntes) : null, noPacote = new Set(sep.saida.map(i => i.chave));
-  const esperado = cnpjEsperado(loja, sep.saida.concat(deAntes && deAntes.ok ? deAntes.itens.filter(i => !noPacote.has(i.chave)) : []));
+  const noPacote = new Set(sep.saida.map(i => i.chave));
+  const esperado = cnpjEsperado(loja, sep.saida.concat(lerUltimoLote(loja.key, 'saida').itens.filter(i => !noPacote.has(i.chave))));
   const s1 = daLojaOuNao(sep.saida, 'saida', esperado), e1 = daLojaOuNao(sep.entrada, 'entrada', esperado);
   sep.saida = s1.daLoja; sep.entrada = e1.daLoja;
   const outroEmitente = s1.fora.concat(e1.fora);
@@ -902,21 +974,20 @@ async function rodada(loja, opts, avisoPrazo) {
      sem ele, e a falha fica no estado. */
   const escrito = {};
   for (const [tipo, novas, ja] of [['saida', novasSaida, jaSaida], ['entrada', novasEntrada, jaEntrada]]) {
-    const ult = lotesDe(loja.key, tipo)[0];
-    const anterior = ult ? lerLote(ult) : null;
+    const anterior = lerUltimoLote(loja.key, tipo);
     // (A241) o lote publicado antes deste conserto pode ter nota de outra empresa: ela não passa pro lote novo — e o lote é refeito sem
     // ela mesmo sem nota nova (o publicado nunca muda, e a extensão não importa o que tem nota de fora: ver estadoAtual)
     // (Codex #54) olha o lote INTEIRO: a de fora que já tinha sido marcada continua dentro do ZIP
-    const doAnterior = anterior && anterior.ok ? daLojaOuNao(anterior.itens, tipo, esperado) : { daLoja: [], fora: [] };
+    const doAnterior = daLojaOuNao(anterior.itens, tipo, esperado);
     if (!novas.length && !doAnterior.fora.length) continue;
-    if (anterior && !anterior.ok) faltantes.ilegivel.push({ lote: ult, motivo: anterior.erro });
+    faltantes.ilegivel.push(...anterior.erros);
     const pendAnt = doAnterior.daLoja.filter(i => !ja.has(i.chave));
     const jaNoLote = new Set(pendAnt.map(i => i.chave));
     const acrescimo = novas.filter(i => !jaNoLote.has(i.chave));
     if (!acrescimo.length && !(doAnterior.fora.length && pendAnt.length)) continue;
     try {
-      const nome = publicarLote(loja.key, tipo, pendAnt.concat(acrescimo));
-      escrito[tipo] = { nome, qtd: pendAnt.length + acrescimo.length, novas_nesta_rodada: acrescimo.length };
+      const nomes = publicarLote(loja.key, tipo, pendAnt.concat(acrescimo));
+      escrito[tipo] = { nome: nomes[0], partes: nomes.length > 1 ? nomes : undefined, qtd: pendAnt.length + acrescimo.length, novas_nesta_rodada: acrescimo.length };
     } catch (e) { faltantes.publicar = e.message; console.error(`[fbs-nf][${loja.key}] ${e.message}`); }
   }
 
@@ -992,17 +1063,28 @@ function limpar(lojaKey) {
 function estadoAtual(loja) {
   const rod = lerRodada(loja.key);
   const base = { ok: true, aviso_prazo: avisoPrazoCnpj(loja), rodada: rod, alerta: alertasDaLoja(loja.key, rod) };
-  const zSaida = lotesDe(loja.key, 'saida')[0] || null;
-  const zEntrada = lotesDe(loja.key, 'entrada')[0] || null;
+  const zSaida = ultimoLote(loja.key, 'saida'), zEntrada = ultimoLote(loja.key, 'entrada');
   // ⚠️ b-tdz2 (Codex, P1): o aviso é calculado aqui (`avisoPrazo` é variável da rotina, não desta função).
-  if (!zSaida && !zEntrada) return Object.assign(base, { precisa: false, motivo: 'nenhum arquivo baixado ainda', novas_saida: 0, novas_entrada: 0 });
+  if (!zSaida.length && !zEntrada.length) return Object.assign(base, { precisa: false, motivo: 'nenhum arquivo baixado ainda', novas_saida: 0, novas_entrada: 0 });
 
   const imp = lerImportadas(loja.key);   // ilegível = erro (a rota responde 500 dizendo), nunca "nada importado"
   const jaSaida = new Set(imp.saida), jaEntrada = new Set(imp.entrada);
-  const ilegiveis = [], comNotaDeFora = [];
+  const ilegiveis = [], comNotaDeFora = [], naoCabem = [], emPartes = [];
   const sabido = cnpjConhecido(loja);
-  function novasDoLote(nome, jaSet, tipo) {
-    if (!nome) return { arquivo: null, novas: 0 };
+  /* (A244) o lote pode ter partes: oferece UMA por vez, a primeira com nota pendente; `total` = as pendentes de todas */
+  function novasDoLote(nomes, jaSet, tipo) {
+    const r = { arquivo: null, novas: 0, total: 0, partes: 0 };
+    for (const nome of nomes) {
+      const p = novasDaParte(nome, jaSet, tipo);
+      if (p.ilegivel && !r.ilegivel) r.ilegivel = p.ilegivel;
+      if (!p.novas) continue;
+      r.partes++; r.total += p.novas;
+      if (!r.arquivo) { r.arquivo = p.arquivo; r.novas = p.novas; }
+    }
+    if (r.partes > 1) emPartes.push(r.total + ' nota(s) de ' + (tipo === 'saida' ? 'saída' : 'entrada') + ' em ' + r.partes + ' partes');
+    return r;
+  }
+  function novasDaParte(nome, jaSet, tipo) {
     const l = lerLote(nome);
     if (!l.ok) { ilegiveis.push(l.erro); return { arquivo: null, ilegivel: nome, novas: 0 }; }
     /* (A241) o lote de antes do conserto com nota de outra empresa: não é oferecido (importar levaria a nota junto) — a próxima busca
@@ -1010,17 +1092,26 @@ function estadoAtual(loja) {
     const q = sabido ? daLojaOuNao(l.itens, tipo, sabido) : { daLoja: l.itens, fora: [] };   // (Codex #54) o ZIP inteiro, não só o que falta marcar
     const novas = q.daLoja.filter(i => !jaSet.has(i.chave)).length;
     if (q.fora.length && novas) { comNotaDeFora.push(nome); return { arquivo: null, novas: 0 }; }
+    if (novas && tamanhoDoLote(nome) > LOTE_MAX_BYTES) {
+      naoCabem.push(l.itens.length > 1 ? 'O último lote passa do limite de 3 MB do Bling — rode a busca de novo (Ctrl+Alt+S): ela o divide em partes.'
+        : 'A NF ' + Number(l.chaves[0].slice(25, 34)) + ' série ' + Number(l.chaves[0].slice(22, 25)) + ' sozinha passa do limite de 3 MB da importação do Bling — baixe o ZIP no painel e fale com o suporte do Bling.');
+      return { arquivo: null, novas: 0 };
+    }
     return { arquivo: nome, novas };
   }
   const s = novasDoLote(zSaida, jaSaida, 'saida');
   const e = novasDoLote(zEntrada, jaEntrada, 'entrada');
   const alertas = [base.alerta].concat(ilegiveis.map(x => '🚨 ' + x + ' — não dá pra importar nem dar baixa nele; rode a busca de novo (Ctrl+Alt+S).'))
-    .concat(comNotaDeFora.length ? ['⚠️ O último lote tem nota de outra empresa e não vai ser importado — rode a busca de novo (Ctrl+Alt+S): ela monta outro só com as desta.'] : []).filter(Boolean);
+    .concat(comNotaDeFora.length ? ['⚠️ O último lote tem nota de outra empresa e não vai ser importado — rode a busca de novo (Ctrl+Alt+S): ela monta outro só com as desta.'] : [])
+    .concat(naoCabem.map(x => '🚨 ' + x))
+    .concat(emPartes.length ? ['📦 ' + emPartes.join(' e ') + ' (o Bling aceita até 3 MB por vez): importe esta e abra de novo pra próxima.'] : []).filter(Boolean);
 
   return Object.assign(base, {
     precisa: (s.novas + e.novas) > 0,
     novas_saida: s.novas,
     novas_entrada: e.novas,
+    novas_saida_total: s.total,      /* (A244) com as das próximas partes */
+    novas_entrada_total: e.total,
     arquivo_saida: s.arquivo,
     arquivo_entrada: e.arquivo,
     arquivo_saida_ilegivel: s.ilegivel || undefined,     /* o raio-x olha o lote ilegível (e diz ZIP_SEM_CHAVES_LEGIVEIS) */
@@ -1050,7 +1141,7 @@ module.exports = {
   cnpjDaLoja, cnpjDaChave,
   lerDePara, acharPorPedido, nfPedidoLoja, reconstruirDePara,
   NF_DIR, rotina, estadoAtual, marcarImportadas, chavesDoZip, caminhoZip, limpar,
-  confirmarLote, lerLote, lotesDe, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
+  confirmarLote, lerLote, lotesDe, ultimoLote, pendentesDoUltimoLote, LOTE_MAX_BYTES, lerRodada, alertaDaRodada, alertasDaLoja, LOTES_MANTER,
   lerImportadas, nfEmitente, nfChave, ymdSP,
   // expostos p/ teste
   separarXmls, daLojaOuNao, cnpjEsperado, fbsGerar, fbsAguardar, fbsBaixar,

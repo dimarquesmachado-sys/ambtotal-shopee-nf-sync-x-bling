@@ -44,23 +44,21 @@ function decodificarChave(chave) {
    tipo pedido, menos as já marcadas em _importado-<loja>.json. É EXATAMENTE o
    conjunto que a extensão re-envia a cada abertura do Bling. */
 function listarPendentes(loja, tipo) {
-  const st = fbsNf.estadoAtual(loja);
-  /* 16/12/2026: o lote ilegível não é oferecido à extensão (arquivo_* nulo) — o raio-x olha ele mesmo assim, pra dizer
-     ZIP_SEM_CHAVES_LEGIVEIS em vez de "nenhum arquivo baixado" */
-  const arquivo = tipo === 'entrada' ? (st.arquivo_entrada || st.arquivo_entrada_ilegivel) : (st.arquivo_saida || st.arquivo_saida_ilegivel);
-  if (!arquivo) return { arquivo: null, arquivo_gerado_em: null, total_no_zip: 0, ja_marcadas: 0, pendentes: [], quando_marcou: null };
-  const chaves = fbsNf.chavesDoZip(arquivo).filter(Boolean);
-  const imp = fbsNf.lerImportadas(loja.key);
-  const ja = new Set(imp[tipo] || []);
+  /* 28/12 (A244): o lote pode ter partes — olha as pendentes de TODAS, não só as da que a extensão importa agora (Codex #59: a parte que não
+     é oferecida, por grande demais, também está pendente; e a que não se lê impede o veredito) */
+  const p = fbsNf.pendentesDoUltimoLote(loja, tipo);
+  if (!p.nomes.length) return { arquivo: null, arquivo_gerado_em: null, total_no_zip: 0, ja_marcadas: 0, pendentes: [], quando_marcou: null };
   let geradoEm = null;
-  try { geradoEm = fs.statSync(path.join(fbsNf.NF_DIR, arquivo)).mtime.toISOString(); } catch (e) {}
+  try { geradoEm = fs.statSync(path.join(fbsNf.NF_DIR, p.nomes[0])).mtime.toISOString(); } catch (e) {}
   return {
-    arquivo,
+    arquivo: p.nomes[0],
+    partes: p.nomes.length > 1 ? p.nomes.length : undefined,
+    ilegiveis: p.ilegiveis,
     arquivo_gerado_em: geradoEm,
-    total_no_zip: chaves.length,
-    ja_marcadas: chaves.filter(c => ja.has(c)).length,
-    pendentes: chaves.filter(c => !ja.has(c)),
-    quando_marcou: imp.quando || null,
+    total_no_zip: p.total,
+    ja_marcadas: p.ja_marcadas,
+    pendentes: p.pendentes,
+    quando_marcou: fbsNf.lerImportadas(loja.key).quando || null,
   };
 }
 
@@ -142,6 +140,12 @@ async function raioX(loja, opts = {}) {
 
   /* Codex #7 (P2): tudo já marcado NÃO é evidência de nada — é o estado em dia.
      Sem pendentes não há o que a extensão re-tente, então nenhum veredito causal. */
+  /* (Codex #59) parte do lote que não se lê: ninguém sabe o que tem nela — sem veredito, por mais que o resto esteja em dia */
+  const semLer = (p.ilegiveis || []).length;
+  const avisoSemLer = semLer ? semLer + ' arquivo(s) do lote não puderam ser lidos (' + p.ilegiveis.slice(0, 3).join(', ') + ') e podem ter nota pendente — rode a busca de novo (/fbs/rodar)' : null;
+  if (!p.pendentes.length && semLer) {
+    return { ok: true, loja: loja.key, tipo, arquivo: p.arquivo, partes: p.partes, partes_ilegiveis: p.ilegiveis, total_no_zip: p.total_no_zip, ja_marcadas: p.ja_marcadas, marcadas_em: p.quando_marcou, arquivo_gerado_em: p.arquivo_gerado_em, pendentes: 0, veredito: 'INDETERMINADO', detalhe: 'o que deu pra ler já está marcado como importado, mas ' + avisoSemLer, varredura_completa: false, linhas: [] };
+  }
   if (!p.pendentes.length) {
     return { ok: true, loja: loja.key, tipo, arquivo: p.arquivo, total_no_zip: p.total_no_zip, ja_marcadas: p.ja_marcadas, marcadas_em: p.quando_marcou, arquivo_gerado_em: p.arquivo_gerado_em, pendentes: 0, veredito: 'SEM_PENDENTES', detalhe: 'todas as chaves do ZIP já estão marcadas como importadas — nada a re-tentar', varredura_completa: true, linhas: [] };
   }
@@ -167,12 +171,13 @@ async function raioX(loja, opts = {}) {
     linhas.push(Object.assign({ chave, serie: dec.serie, numero: dec.numero }, r));
   }
 
-  const varreduraCompleta = cortadas <= 0 && pular === 0 && comErro === 0;
+  const varreduraCompleta = cortadas <= 0 && pular === 0 && comErro === 0 && !semLer;
   let veredito, detalhe, leiturasPossiveis;
   if (!varreduraCompleta) {
     veredito = 'INDETERMINADO';
     detalhe = 'verifiquei ' + (noBling + fora) + ' de ' + p.pendentes.length + ' pendentes'
       + (comErro ? ' (' + comErro + ' consultas falharam)' : '')
+      + (semLer ? ' (' + avisoSemLer + ')' : '')
       + (cortadas ? ' (' + cortadas + ' além do limite=' + limite + ')' : '')
       + ' — sem veredito sobre varredura incompleta; rode de novo'
       + (cortadas > 0 ? '. Pra fechar veredito numa tacada: &tudo=1 (' + p.pendentes.length + ' consultas ao Bling). Pra só OLHAR a próxima fatia: &pular=' + (pular + olhar.length) + '&limite=' + limite : '');
@@ -195,6 +200,8 @@ async function raioX(loja, opts = {}) {
     loja: loja.key,
     tipo,
     arquivo: p.arquivo,
+    partes: p.partes,
+    partes_ilegiveis: semLer ? p.ilegiveis : undefined,
     arquivo_gerado_em: p.arquivo_gerado_em,
     total_no_zip: p.total_no_zip,
     ja_marcadas: p.ja_marcadas,
