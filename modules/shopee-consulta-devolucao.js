@@ -297,13 +297,15 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
 /* (A268) o que passa a valer: a construcao INTEIRA troca o indice; a incompleta soma ao anterior, sem apagar nada. Outra construcao
    inteira que terminou enquanto esta (incompleta) rodava e mais nova que ela: fica a outra. */
 function publicarIndice(anterior, novo, comecouEm) {
-  if (!novo.incompleto.length) { novo.ultimo_integro_em = novo.ts; novo.do_anterior = 0; return novo; }
-  if (anterior && !anterior.incompleto.length && anterior.ts > comecouEm) return anterior;
+  if (!novo.incompleto.length) { novo.ultimo_integro_em = novo.ts; novo.ultimo_integro_dias = novo.dias; novo.do_anterior = 0; return novo; }
+  // (Codex #55) so se ela cobre a janela desta: a de 60 dias que terminou no meio da de 90 jogava fora o que a de 90 achou de 61 a 90
+  if (anterior && !anterior.incompleto.length && anterior.ts > comecouEm && anterior.dias >= novo.dias) return anterior;
   const mapa = Object.assign({}, (anterior && anterior.mapa) || {});
   for (const k of Object.keys(novo.mapa)) if (novo.mapa[k]._detalhe || !mapa[k] || !mapa[k]._detalhe) mapa[k] = novo.mapa[k];   // (o sem detalhe nao troca o detalhado)
   novo.do_anterior = Object.keys(mapa).length - Object.keys(novo.mapa).length;
   novo.mapa = mapa;
   novo.ultimo_integro_em = (anterior && anterior.ultimo_integro_em) || null;
+  novo.ultimo_integro_dias = (anterior && anterior.ultimo_integro_dias) || null;   // (de quantos dias ele era)
   return novo;
 }
 

@@ -686,6 +686,7 @@ app.get('/:loja/interno/indice-status', resolverLoja, async (req, res) => {
     com_tracking: idx.comTracking,
     incompleto: (idx.incompleto || []).length ? idx.incompleto : undefined,
     ultimo_integro_em: idx.ultimo_integro_em ? new Date(idx.ultimo_integro_em).toISOString() : null,
+    ultimo_integro_dias: idx.ultimo_integro_dias || null,
     vindos_do_anterior: idx.do_anterior || 0,
     cobertura: idx.cobertura,
     dias: idx.dias,
@@ -1292,7 +1293,7 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
       let ped = idx.mapa[alvoTrk];
       if (!ped) {
         const resumoIdx = { cancelados: idx.total, com_tracking: idx.comTracking, dias: idx.dias, sem_rastreio_por_erro: idx.sem_rastreio_por_erro || {},
-          sem_detalhe: idx.semDetalhe || 0, cobertura: idx.cobertura, ultimo_integro_em: idx.ultimo_integro_em ? new Date(idx.ultimo_integro_em).toISOString() : null };
+          sem_detalhe: idx.semDetalhe || 0, cobertura: idx.cobertura, ultimo_integro_em: idx.ultimo_integro_em ? new Date(idx.ultimo_integro_em).toISOString() : null, ultimo_integro_dias: idx.ultimo_integro_dias || null };
         // 23/12/2026 (Codex A267): "nao esta no indice" so e "nao existe" com o indice INTEIRO. Com trecho que a Shopee
         // nao deixou ler, o rastreio pode estar justamente no buraco: indisponivel, com a etapa.
         if ((idx.incompleto || []).length) {

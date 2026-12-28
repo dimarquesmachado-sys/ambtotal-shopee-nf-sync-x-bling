@@ -59,7 +59,10 @@ const vale = () => global._idxTrackingCancelados.amb;
   assert.deepStrictEqual([chaves(i), i.do_anterior, i.ultimo_integro_em === i.ts], [['BR0000P7'], 0, true], 'só a construção inteira troca o índice');
   /* uma inteira que terminou enquanto a incompleta rodava */
   const cheia = Object.assign({}, i, { ts: i.ts + 1000 });
-  assert.strictEqual(cons.publicarIndice(cheia, { ts: i.ts + 2000, incompleto: ['x'], mapa: {} }, i.ts + 500), cheia, 'fica a inteira, que é mais nova que o começo desta');
+  assert.strictEqual(cons.publicarIndice(cheia, { ts: i.ts + 2000, dias: 60, incompleto: ['x'], mapa: {} }, i.ts + 500), cheia, 'fica a inteira, que é mais nova que o começo desta');
+  /* (Codex #55) a de 60 dias que terminou no meio da de 90 não apaga o que a de 90 achou */
+  const larga = cons.publicarIndice(cheia, { ts: i.ts + 2000, dias: 90, incompleto: ['x'], mapa: { BRVELHO: { order_sn: 'V75' } } }, i.ts + 500);
+  assert.deepStrictEqual([chaves(larga), larga.dias, larga.incompleto, larga.ultimo_integro_dias], [['BR0000P7', 'BRVELHO'], 90, ['x'], 60], 'a janela maior continua valendo, incompleta, com o que as duas acharam');
   assert.strictEqual(cons.publicarIndice(null, { ts: 5, incompleto: ['x'], mapa: { A: {} } }, 1).ultimo_integro_em, null);
 
   /* ═══ 2 — a rota, com o servidor no ar ═══ */
