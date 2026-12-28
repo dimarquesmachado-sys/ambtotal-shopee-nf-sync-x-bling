@@ -9,6 +9,7 @@ const path = require('path');
 const https = require('https');
 const zlib = require('zlib');   // v2.6.0: a Shopee entrega a etiqueta ZPL dentro de um ZIP
 const { SHOPEE_BASE } = require('./lojas');
+const conf = require('./shopee-nf-conferencia');   // 28/12: as decisoes de antes de escrever (Codex A256/A257/A259)
 
 // Agent HTTPS que NAO reusa conexoes (keepAlive:false). O reuso de socket e a
 // causa comum do erro "Premature close" no node-fetch em alguns ambientes (Render).
@@ -334,7 +335,7 @@ async function listarPedidosReadyToShip(loja, diasAtras = 7) {
   return listarPedidosPorStatus(loja, 'READY_TO_SHIP', diasAtras);
 }
 
-async function buscarDetalhesPedidos(loja, orderSnList) {
+async function buscarDetalhesPedidos(loja, orderSnList, campos = 'invoice_data,item_list,shipping_carrier,recipient_address') {
   if (orderSnList.length === 0) return [];
   if (orderSnList.length > 50) orderSnList = orderSnList.slice(0, 50);
 
@@ -351,7 +352,7 @@ async function buscarDetalhesPedidos(loja, orderSnList) {
     `shop_id=${tokens.shop_id}`,
     `sign=${sign}`,
     `order_sn_list=${orderSnList.join(',')}`,
-    `response_optional_fields=invoice_data,item_list,shipping_carrier,recipient_address`
+    `response_optional_fields=${campos}`
   ].join('&');
 
   const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
@@ -408,7 +409,7 @@ async function uploadInvoice(loja, orderSn, xmlConteudo, chaveAcesso, numeroNf) 
 
   const data = await response.json();
   console.log(`[uploadInvoice][${loja.key}] resposta: HTTP ${response.status} | ${JSON.stringify(data)}`);
-  if (data.error) throw new Error(`[${loja.key}] Shopee uploadInvoice erro: ${JSON.stringify(data)}`);
+  if (data.error) throw Object.assign(new Error(`[${loja.key}] Shopee uploadInvoice erro: ${JSON.stringify(data)}`), { recusa: { error: data.error, message: data.message || '' } });   /* 28/12 (A257): o codigo e o texto da recusa, separados do resto do JSON */
   /* 15/12 (A252) HTTP de erro sem o erro da Shopee no corpo não é "NF enviada" */
   const stU = Number(response.status) || 200;
   if (stU < 200 || stU > 299) throw new Error(`[${loja.key}] Shopee uploadInvoice HTTP ${stU} sem resposta: ${JSON.stringify(data).slice(0, 120)}`);
@@ -553,21 +554,55 @@ async function checarProntidaoEnvio(loja, orderSn) {
    NF-e é emitida por ELA — nós só importamos o XML pro Bling depois (por isso a nota existe
    sem estar vinculada ao pedido, e o robô a dava por ausente). Não há envio a organizar nem
    NF a subir; insistir só gera alarme falso e esconde os pedidos que REALMENTE travaram. */
+/* 28/12/2026 (Codex A256): a pergunta agora vem ANTES de qualquer escrita, com ou sem NF no Bling (o motor), e pede à Shopee os campos que o
+   classificador lê — antes o marcador (`fulfillment_flag`) e os pacotes não eram pedidos. `desconhecido`: a consulta falhou, ou o pedido
+   veio sem marcador nenhum — não dá pra dizer de quem é o envio; o motor não escreve e confere de novo no próximo ciclo. */
+const CAMPOS_LOGISTICA = 'order_status,fulfillment_flag,package_list,shipping_carrier';
+/* a trava contra parar tudo por engano: se a Shopee nunca mandou marcador nenhum e já são 5 pedidos lidos sem ele, o que falta é o campo na
+   resposta dela, não a identificação de um pedido — segue como envio próprio (o que se fazia até hoje), e o log diz */
+const _marcador = { vistos: 0, sem: 0 };
+function _classificar(loja, d) {
+  const q = conf.quemEnvia(d);
+  if (d) { if (q.desconhecido) _marcador.sem++; else _marcador.vistos++; }
+  if (q.desconhecido && d && !_marcador.vistos && _marcador.sem >= 5) {
+    console.warn(`[quemEnvia][${loja.key}] a Shopee nao esta mandando o marcador de Full (${_marcador.sem} pedidos sem ele): seguindo como envio proprio`);
+    return { full: false, motivo: 'a Shopee nao manda o marcador' };
+  }
+  return q;
+}
+/* a API que recusa a lista de campos (já aconteceu com outro campo opcional) não pode deixar todo pedido "desconhecido": tenta sem o marcador
+   — os pacotes e a transportadora também dizem se é Full */
+async function _detalhesDaLogistica(loja, sns) {
+  try { return await buscarDetalhesPedidos(loja, sns, CAMPOS_LOGISTICA); }
+  catch (e) {
+    if (!/get_order_detail erro/.test(String(e && e.message))) throw e;   // (rede: não adianta trocar os campos)
+    return buscarDetalhesPedidos(loja, sns, 'order_status,package_list,shipping_carrier');
+  }
+}
 async function ehPedidoFull(loja, orderSn) {
   try {
-    const dets = await buscarDetalhesPedidos(loja, [orderSn]);
-    const d = Array.isArray(dets) ? dets[0] : null;
-    if (!d) return { full: false, motivo: 'sem detalhe' };
-    /* 17/12 (A255): todos os pacotes, não só o 1º */
-    const pkgs = Array.isArray(d.package_list) ? d.package_list.filter(Boolean) : [];
-    const alvos = [d.fulfillment_flag, d.shipping_carrier, ...pkgs.flatMap(pkg => [pkg.fulfillment_flag, pkg.shipping_carrier])]
-      .map(x => String(x || '').toLowerCase());
-    const full = alvos.some(t => t.includes('fulfilled_by_shopee') || t === 'full' || t.startsWith('full'));
-    return { full, motivo: alvos.filter(Boolean).join(' | ') || 'sem marcador' };
+    const dets = await _detalhesDaLogistica(loja, [orderSn]);
+    return _classificar(loja, (Array.isArray(dets) ? dets : []).find(d => d && String(d.order_sn) === String(orderSn)) || null);
   } catch (e) {
-    /* na dúvida NÃO pula: melhor um alarme falso do que deixar pedido de verdade parado */
-    return { full: false, motivo: 'erro: ' + String(e.message || e).slice(0, 120) };
+    return { full: false, desconhecido: true, motivo: 'erro: ' + String(e.message || e).slice(0, 120) };
   }
+}
+/* a mesma pergunta pros pedidos do ciclo, 50 por chamada. → Map order_sn → { full, desconhecido, motivo } (o que não veio fica de fora do
+   Map: o motor pergunta de novo, por pedido) */
+async function logisticaDosPedidos(loja, orderSns) {
+  const mapa = new Map();
+  for (let i = 0; i < orderSns.length; i += 50) {
+    try {
+      for (const d of await _detalhesDaLogistica(loja, orderSns.slice(i, i + 50))) if (d && d.order_sn) mapa.set(String(d.order_sn), _classificar(loja, d));
+    } catch (e) { console.warn(`[quemEnvia][${loja.key}] lote de ${Math.min(50, orderSns.length - i)} pedido(s) nao lido: ${String(e.message || e).slice(0, 160)}`); }
+  }
+  return mapa;
+}
+/* 28/12 (A257): a nota que a Shopee tem neste pedido (invoice_data), ou null se ela não disse. A consulta que falha SOBE. */
+async function notaDoPedido(loja, orderSn) {
+  const dets = await buscarDetalhesPedidos(loja, [orderSn], 'invoice_data');
+  const d = (Array.isArray(dets) ? dets : []).find(x => x && String(x.order_sn) === String(orderSn));
+  return (d && d.invoice_data) || null;
 }
 
 async function shipOrder(loja, orderSn) {
@@ -893,7 +928,7 @@ async function escrowPedido(loja, orderSn) {
 }
 
 module.exports = {
-  ehPedidoFull,
+  ehPedidoFull, logisticaDosPedidos, notaDoPedido,
   etiquetaPedido,
   escrowPedido,
   conferirEscrow,

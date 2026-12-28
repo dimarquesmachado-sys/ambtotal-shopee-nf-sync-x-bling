@@ -11,15 +11,26 @@ NF emitida no Bling mas dados fiscais nao chegam na Shopee. Pedido fica travado 
 
 Solucao automatica:
 1. Lista pedidos Shopee `READY_TO_SHIP`
-2. Detecta sem NF (campo `invoice_data` vazio)
+2. Confere **quem envia**: pedido do Shopee Full é da Shopee (nota e envio), com ou sem NF ligada no Bling
 3. Busca pedido no Bling via `numeroLoja = order_sn`
-4. Baixa XML autorizado do Bling
-5. Envia XML pra Shopee
+4. Baixa XML autorizado do Bling e **confere se é o desta nota** (inteiro, chave, número, emitente, protocolo)
+5. Envia XML pra Shopee. Se ela disser que o pedido já tem nota, **confere se é a certa**
 6. Dispara "Organizar Envio"
 
 Cron: a cada 10min, 06h-22h horario de Sao Paulo.
 
 ---
+
+### O que segura um pedido (e fica em `/logs`)
+
+| Estado | O que houve | O que acontece |
+|---|---|---|
+| `full_shopee_ignorado` | é Shopee Full | nada nosso a fazer |
+| `logistica_a_conferir` | a Shopee não respondeu, ou não disse de quem é o envio | tenta no próximo ciclo |
+| `xml_nf_invalido` | o XML é de outra nota, de outra empresa, ou a SEFAZ não autorizou | nada sobe: conferir a NF no Bling |
+| `nf_divergente_na_shopee` | a Shopee tem outra nota neste pedido | o envio não é organizado: trocar no Seller Center |
+| `nf_a_conferir` | a Shopee diz que já tem nota e não mostra qual, e não fomos nós que subimos | conferir no Seller Center |
+| `multi_volume_conferir`, `pedido_bling_ambiguo`, `impedido_cancelamento` | mais de um volume · dois pedidos no Bling · cancelado | conferir |
 
 ## Deploy Render
 

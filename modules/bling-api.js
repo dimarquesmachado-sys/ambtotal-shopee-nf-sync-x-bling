@@ -4,6 +4,7 @@
 const fetch = require('node-fetch');
 const https = require('https');
 const { getValidBlingToken, refreshBlingToken } = require('./token-manager');
+const conferencia = require('./shopee-nf-conferencia');   // 28/12: o XML conferido antes de subir (Codex A259)
 
 const BLING_BASE = 'https://api.bling.com.br/Api/v3';
 
@@ -260,6 +261,9 @@ async function baixarXmlComRetry(loja, url, maxTentativas = 4) {
       if (!texto || texto.length < 100) {
         throw new Error(`XML vazio ou muito curto (${texto ? texto.length : 0} chars)`);
       }
+      // 28/12/2026 (Codex A259): a pagina de erro e o arquivo cortado no meio passavam daqui (comecam com "<") — baixa de novo
+      const est = conferencia.estruturaDoXml(texto);
+      if (est.erro) throw new Error(`o arquivo da NF ${est.erro}`);
       if (tentativa > 1) {
         console.log(`[baixarXmlComRetry][${loja.key}] sucesso na tentativa ${tentativa}`);
       }
@@ -304,12 +308,16 @@ async function baixarXmlAutorizado(loja, nfeId) {
   const inicioXml = xmlConteudo.trimStart().slice(0, 60);
   console.log(`[baixarXmlAutorizado][${loja.key}] XML inicio: ${inicioXml}`);
   console.log(`[baixarXmlAutorizado][${loja.key}] tamanho: ${xmlConteudo.length} chars`);
-  if (!inicioXml.includes('<?xml') && !inicioXml.includes('<')) {
-    throw new Error(`[${loja.key}] Conteudo baixado nao parece XML: ${inicioXml}`);
-  }
+  /* 28/12/2026 (Codex A259 — "XML divergente dos dados da NF é encaminhado à Shopee"): qualquer coisa com um "<" passava. Agora o XML tem que
+     estar inteiro e ser DESTA nota: a chave e o numero do cadastro, o emitente, e o protocolo da SEFAZ quando vem. Senao: nada sobe. */
+  let cnpjLoja = null;
+  try { cnpjLoja = require('./fbs-nf').cnpjDaLoja(loja); } catch (e) { /* sem CNPJ conhecido: confere so contra a chave */ }
+  const cf = conferencia.conferirXmlDaNf(xmlConteudo, { chave: nf.chaveAcesso, numero: nf.numero, serie: nf.serie, cnpjLoja });
+  if (!cf.ok) throw Object.assign(new Error(`[${loja.key}] NF ${nf.numero || nfeId}: ${cf.motivo}`), { codigo: 'xml_nf_invalido', motivo: cf.motivo });
+  if (cf.semProtocolo) console.warn(`[baixarXmlAutorizado][${loja.key}] NF ${nf.numero || nfeId}: o XML veio sem o protocolo da SEFAZ (o Bling diz autorizada)`);
 
   return {
-    chave: nf.chaveAcesso,
+    chave: cf.chave,
     numero: nf.numero,
     serie: nf.serie,
     xmlConteudo: xmlConteudo,

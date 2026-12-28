@@ -837,6 +837,7 @@ app.get('/:loja/oauth/callback-shopee', resolverLoja, async (req, res) => {
 // estoquista sempre encontra indice quente (~2s).
 // =============================================================================
 // 23/12/2026 (Codex A267): a construcao foi pro modulo (testavel), com as marcas do que nao deu pra ler.
+const _confNf = require('./modules/shopee-nf-conferencia');
 const _consDev = require('./modules/shopee-consulta-devolucao');
 const construirIndiceTracking = _consDev.construirIndiceTracking;
 
@@ -1513,6 +1514,9 @@ const _resync = { rodando: false, inicio: null, fim: null, total: 0, feitos: 0, 
 // (b) recusa da Shopee ("already/duplicate/arranged") NAO e sucesso — vira
 //     'recusada_shopee', que e exatamente o caso que precisa de mao humana.
 async function trocarNfNaShopee(loja, orderSn) {
+  /* 28/12 (Codex A256): no Full a nota e da Shopee — nada nosso sobe, nem por aqui */
+  const quem = await shopee.ehPedidoFull(loja, orderSn);
+  if (quem.full || quem.desconhecido) return { order_sn: orderSn, status: quem.full ? 'full_shopee_ignorado' : 'logistica_a_conferir', detalhe: quem.full ? 'Shopee Full: a NF-e e da Shopee' : 'nao deu pra saber se o envio e nosso (' + quem.motivo + ') — tente de novo' };
   // pedidos ANTIGOS (o caso deste conserto) nao aparecem nas 10 primeiras da lista
   // que o Bling devolve — aqui vale varrer varias paginas ate achar o casamento exato
   const pedido = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: 12 });
@@ -1531,6 +1535,7 @@ async function trocarNfNaShopee(loja, orderSn) {
     }
     return { order_sn: orderSn, status: 'erro_upload', nf_correta: nf.numero, detalhe: msg.slice(0, 180) };
   }
+  _confNf.anotarNotaEnviada(loja.key, orderSn, nf.chave);   // (28/12, A257)
   await log.logSync({ order_sn: orderSn, loja: loja.key, pedido_bling_id: pedido.id, nfe_id: nfeId, chave_acesso: nf.chave, status: 'sucesso', etapa: 'resync_nf' });
   return { order_sn: orderSn, status: 'nf_trocada', nf_correta: nf.numero, chave: nf.chave };
 }
