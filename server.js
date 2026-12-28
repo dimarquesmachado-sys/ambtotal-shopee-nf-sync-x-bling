@@ -18,8 +18,8 @@ const shopee = require('./modules/shopee-api');
 const engine = require('./modules/sync-engine');
 const bling = require('./modules/bling-api');
 
-// Trava unica: cron, lote de re-sync e syncs manuais nao rodam ao mesmo tempo (Codex PR#4)
-let cicloRodando = false;
+// A trava POR LOJA: cron, lote de re-sync e syncs manuais nao rodam ao mesmo tempo na mesma loja (Codex PR#4; por loja desde 28/12, A275)
+const trava = require('./modules/trava-por-loja');
 const log = require('./modules/supabase-log');
 const { getConfigLoja, lojasValidas, lojasConfiguradas, SHOPEE_BASE } = require('./modules/lojas');
 const fbsNf = require('./modules/fbs-nf');
@@ -1455,8 +1455,8 @@ app.get('/pendentes', async (req, res) => {
    único (nasceu na caça dos 2 Retirada pelo Comprador que não organizavam). */
 app.get('/:loja/sincronizar/:orderSn', resolverLoja, async (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found');
-  if (cicloRodando) return res.status(409).json({ erro: 'ciclo/lote rodando agora — tente de novo em 1-2 min' });
-  cicloRodando = true;
+  const soltar = trava.pegar(req.loja.key, 'pedido único');   /* 28/12 (A275): a trava é desta loja, não do serviço inteiro */
+  if (!soltar) return res.status(409).json({ erro: trava.recado(req.loja.key) });
   try {
     /* Codex #9: o wrapper convertia diagnóstico não-sucesso em exceção GENÉRICA e a
        rota perdia order_status/detalhe da Shopee — o diagnóstico devolve o objeto
@@ -1465,38 +1465,35 @@ app.get('/:loja/sincronizar/:orderSn', resolverLoja, async (req, res) => {
     res.json(r);
   } catch (e) {
     res.status(500).json({ erro: e.message });
-  } finally { cicloRodando = false; }
+  } finally { soltar(); }
 });
 
 app.post('/:loja/sincronizar/:orderSn', resolverLoja, async (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found'); // protegido: exige ?k=ADMIN_KEY
   // Codex PR#4: a trava vale pras entradas MANUAIS tambem — senao um sync avulso
   // durante o lote de re-sync sobe a mesma NF duas vezes e suja o relatorio
-  if (cicloRodando) return res.status(409).json({ erro: 'ciclo/lote rodando agora — tente de novo em 1-2 min' });
-  cicloRodando = true;   // Codex PR#4: SEGURA a trava, não só confere (senão o cron entra por baixo)
+  const soltar = trava.pegar(req.loja.key, 'pedido único');   // Codex PR#4: SEGURA a trava, não só confere (senão o cron entra por baixo)
+  if (!soltar) return res.status(409).json({ erro: trava.recado(req.loja.key) });
   try {
     const r = await engine.sincronizarPedido(req.loja.key, req.params.orderSn, { maxPaginas: 12 });
     res.json(r);
   } catch (e) {
     res.status(500).json({ erro: e.message });
   } finally {
-    cicloRodando = false;
+    soltar();
   }
 });
 
 // Roda ciclo completo de todas as lojas
 app.post('/sincronizar-ciclo', async (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found'); // protegido: exige ?k=ADMIN_KEY
-  if (cicloRodando) return res.status(409).json({ erro: 'ciclo/lote rodando agora — tente de novo em 1-2 min' });   // Codex PR#4
-  cicloRodando = true;   // Codex PR#4: segura a trava durante o ciclo manual inteiro
+  /* 28/12 (A275): cada loja tem a trava dela, dentro do ciclo; a ocupada volta marcada `ocupada` e as outras rodam */
   try {
     const dryRun = req.body?.dryRun === true;
     const r = await engine.cicloTodasLojas({ dryRun });
     res.json(r);
   } catch (e) {
     res.status(500).json({ erro: e.message });
-  } finally {
-    cicloRodando = false;
   }
 });
 
@@ -1511,8 +1508,7 @@ app.post('/sincronizar-ciclo', async (req, res) => {
 // (35 pedidos x ~35s estouraria qualquer timeout de request) e responde na hora;
 // o progresso sai no mesmo endereco com &status=1.
 // =============================================================================
-// Trava compartilhada com o cron (declarada aqui porque a rota de re-sync abaixo
-// tambem a usa — Codex PR#4: sem isso o ciclo agendado de 5-10min processaria o
+// A trava da loja e compartilhada com o cron (Codex PR#4: sem isso o ciclo agendado de 5-10min processaria o
 // mesmo pedido no meio do lote, gerando upload duplicado e resultado nao confiavel).
 
 const _resync = { rodando: false, inicio: null, fim: null, total: 0, feitos: 0, trocadas: 0, recusadas: 0, falhas: 0, resultados: [] };
@@ -1555,7 +1551,6 @@ app.get('/:loja/resync-nfs', resolverLoja, async (req, res) => {
 
   if (req.query.status) return res.json(_resync);
   if (_resync.rodando) return res.json({ ok: true, ja_rodando: true, ..._resync });
-  if (cicloRodando) return res.status(409).json({ ok: false, erro: 'ciclo automatico rodando agora — tente de novo em 1-2 min' });
 
   // Codex PR#4: order_sn repetido faria o 2o upload voltar como 'already' e o
   // relatorio acusaria o MESMO pedido como trocado E precisando de mao humana
@@ -1564,8 +1559,9 @@ app.get('/:loja/resync-nfs', resolverLoja, async (req, res) => {
   if (sns.length > 100) return res.status(400).json({ ok: false, erro: `maximo 100 por vez (recebi ${sns.length})` });
 
   const lojaKey = req.loja.key;
+  const soltar = trava.pegar(lojaKey, 'troca de NF em lote');   // segura o cron DESTA loja enquanto o lote roda (28/12, A275)
+  if (!soltar) return res.status(409).json({ ok: false, erro: trava.recado(lojaKey) });
   Object.assign(_resync, { rodando: true, inicio: new Date().toISOString(), fim: null, total: sns.length, feitos: 0, trocadas: 0, recusadas: 0, falhas: 0, resultados: [], loja: lojaKey });
-  cicloRodando = true;   // segura o cron enquanto o lote roda
 
   (async () => {
     for (const sn of sns) {
@@ -1584,7 +1580,7 @@ app.get('/:loja/resync-nfs', resolverLoja, async (req, res) => {
     }
     console.log(`[resync-nfs][${lojaKey}] fim — ${_resync.trocadas} trocada(s), ${_resync.recusadas} recusada(s), ${_resync.falhas} falha(s) de ${_resync.total}`);
   })().catch(e => { _resync.erro_fatal = String(e.message || e).slice(0, 200); })
-    .finally(() => { _resync.rodando = false; _resync.fim = new Date().toISOString(); cicloRodando = false; });
+    .finally(() => { _resync.rodando = false; _resync.fim = new Date().toISOString(); soltar(); });
 
   res.json({ ok: true, iniciado: true, total: sns.length, loja: lojaKey, acompanhe: `/${lojaKey}/resync-nfs?status=1&k=SUA_ADMIN_KEY` });
 });
@@ -1655,21 +1651,14 @@ app.get('/logs', async (req, res) => {
 // CRON
 // =============================================================================
 
-// Trava simples: evita que dois disparos rodem o ciclo ao mesmo tempo
-// (importante porque os dois agendamentos se sobrepoem em alguns minutos).
+// Os dois agendamentos se sobrepoem em alguns minutos: a trava de cada loja (modules/trava-por-loja.js, 28/12, A275) evita dois ciclos
+// na mesma loja — a que ainda esta no ciclo anterior e pulada, as outras rodam.
 async function dispararCiclo(origem) {
-  if (cicloRodando) {
-    console.log(`[cron][${origem}] Ciclo anterior ainda rodando, pulando este disparo`);
-    return;
-  }
-  cicloRodando = true;
   console.log(`[cron][${origem}] Disparando ciclo de todas as lojas`);
   try {
     await engine.cicloTodasLojas({ dryRun: false });
   } catch (e) {
     console.error(`[cron][${origem}] Erro no ciclo:`, e.message);
-  } finally {
-    cicloRodando = false;
   }
 }
 

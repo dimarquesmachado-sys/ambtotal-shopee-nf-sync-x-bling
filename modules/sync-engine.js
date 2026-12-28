@@ -6,10 +6,33 @@ const shopee = require('./shopee-api');
 const bling = require('./bling-api');
 const log = require('./supabase-log');
 const conf = require('./shopee-nf-conferencia');
+const trava = require('./trava-por-loja');
+
+/* 28/12/2026 (Codex A275 — "Uma loja lenta segura o cron e as operações manuais das três"): as lojas eram atendidas uma depois da outra, sob uma
+   trava só, e cada NF nova parava o ciclo 30 s esperando a Shopee validar: dez NFs na primeira loja eram 5 minutos antes de a segunda começar.
+   Agora:
+     · cada loja tem o ciclo e a trava dela, ao mesmo tempo que as outras;
+     · a espera da validação não para a fila: o motor segue com os outros pedidos e volta a cada um quando os 30 s dele passaram;
+     · a NF que já subiu fica guardada (nf-enviadas-shopee.json): o ciclo seguinte, ou o serviço que reiniciou no meio, retoma da validação sem
+       mandar o XML de novo. Passados 20 min sem ficar pronta, manda outra vez, como antes;
+     · cada loja tem um tempo por ciclo; o que não couber fica pro próximo, e quem espera há mais tempo vai na frente. */
+const VALIDACAO_MS = 30000;
+const RETOMAR_MS = 20 * 60000;
+const ORCAMENTO_MS = 9 * 60000;
+const dorme = (ms) => new Promise((r) => setTimeout(r, ms));
 const { lojasConfiguradas, getConfigLoja } = require('./lojas');
 
-// Processa o fluxo completo de UM pedido pra uma loja.
+// Processa o fluxo completo de UM pedido pra uma loja: a nota, a espera da validacao e o envio.
 async function processarPedido(loja, orderSn, opts = {}) {
+  const a = await prepararNota(loja, orderSn, opts);
+  if (a.status) return a;
+  if (a.validaEm > Date.now()) await dorme(a.validaEm - Date.now());
+  return organizarEnvio(loja, orderSn, a);
+}
+
+/* A 1a metade: confere quem envia, acha a NF e a sobe. → o resultado final (tem `status`), ou o que a 2a metade precisa
+   ({ pedidoBling, nfeId, nfData, notaSemConferir, validaEm }: `validaEm` = quando da pra conferir a prontidao) */
+async function prepararNota(loja, orderSn, opts = {}) {
   /* 28/12/2026 (Codex A256 — "A NF de um pedido Full com vínculo no Bling segue o fluxo de envio próprio"): QUEM ENVIA vem antes de tudo. Só se
      perguntava quando o Bling não tinha NF; com a nota ligada (conciliação ou à mão), o motor subia o XML e organizava uma remessa que é da
      Shopee. Full: nada nosso a fazer. Sem dar pra saber (a consulta falhou, ou o pedido veio sem marcador): não escreve, confere no próximo
@@ -57,7 +80,12 @@ async function processarPedido(loja, orderSn, opts = {}) {
 
   // Tenta subir a NF. Se ja existe na Shopee (erro de duplicada/ja enviada),
   // nao aborta - segue pro organizar envio, que pode ser o que falta.
-  let nfJaEstava = false, notaSemConferir = null;
+  let notaSemConferir = null, validaEm = 0;
+  const jaSubiu = conf.quandoEnviamos(loja.key, orderSn, nfData.chave);
+  if (jaSubiu && Date.now() - jaSubiu < RETOMAR_MS) {
+    console.log(`[sync-engine][${loja.key}] ${orderSn}: a NF ${nfData.numero} subiu ha ${Math.round((Date.now() - jaSubiu) / 1000)} s, retomo da validacao (sem reenviar)`);
+    return { pedidoBling, nfeId, nfData, notaSemConferir, validaEm: jaSubiu + VALIDACAO_MS };
+  }
   try {
     await shopee.uploadInvoice(loja, orderSn, nfData.xmlConteudo, nfData.chave, nfData.numero);
     conf.anotarNotaEnviada(loja.key, orderSn, nfData.chave);   // (A257) a prova de qual nota subiu, pra quando a Shopee disser "ja tem"
@@ -65,10 +93,10 @@ async function processarPedido(loja, orderSn, opts = {}) {
       order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId,
       chave_acesso: nfData.chave, status: 'sucesso', etapa: 'upload_invoice'
     });
+    validaEm = Date.now() + VALIDACAO_MS;   // a Shopee processa a NF antes de liberar o envio (validacao SERPRO)
   } catch (e) {
     // "ja tem nota" nao e falha — mas TAMBEM NAO E PROVA de que a nota de la e a certa (28/12, Codex A257): confere qual e
     if (conf.lerRecusaDaNota(e) !== 'ja_tem') throw e; // erro real no upload, aborta
-    nfJaEstava = true;
     const c = await qualNotaEstaLa(loja, orderSn, nfData);
     if (c.tipo === 'diverge') {
       console.warn(`[sync-engine][${loja.key}] ${orderSn}: ${c.motivo} — envio NAO organizado`);
@@ -78,9 +106,11 @@ async function processarPedido(loja, orderSn, opts = {}) {
     console.log(`[sync-engine][${loja.key}] NF ja estava na Shopee p/ ${orderSn}: ${c.motivo}`);
   }
 
-  // Aguarda a Shopee processar a NF antes de checar prontidao (validacao SERPRO)
-  if (!nfJaEstava) await new Promise(r => setTimeout(r, 30000));
+  return { pedidoBling, nfeId, nfData, notaSemConferir, validaEm };
+}
 
+/* A 2a metade: a NF esta la (e validada, se subiu agora) — confere a prontidao e organiza o envio. So fala com a Shopee. */
+async function organizarEnvio(loja, orderSn, { pedidoBling, nfeId, nfData, notaSemConferir }) {
   // Antes de organizar envio, CHECA se o pedido esta pronto (recomendacao oficial
   // Shopee FAQ 727: so chamar ship_order quando READY_TO_SHIP e nao arranjado).
   // Isso evita chamadas que falhariam e derrubariam a taxa de sucesso do app.
@@ -195,8 +225,18 @@ function janelaDosPedidos(orderSns, agora = new Date()) {
   return { dataInicial: iso(menor - 2 * DIA_MS), dataFinal: iso(hoje + DIA_MS) };
 }
 
+/* quem espera ha mais tempo vai na frente (A275): sem isto, com o tempo do ciclo acabando antes da lista, o fim dela nunca chegava */
+const _ultimaVez = new Map();   // loja → Map(order_sn → quando foi tentado)
+function porEspera(lojaKey, lista) {
+  const antes = _ultimaVez.get(lojaKey) || new Map(), agora = new Map();
+  for (const p of lista) if (antes.has(p.order_sn)) agora.set(p.order_sn, antes.get(p.order_sn));
+  _ultimaVez.set(lojaKey, agora);   // (so os que continuam na lista)
+  return lista.slice().sort((a, b) => (agora.get(a.order_sn) || 0) - (agora.get(b.order_sn) || 0));
+}
+
 // Ciclo de UMA loja.
-async function cicloLoja(loja, { dryRun = false } = {}) {
+async function cicloLoja(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS } = {}) {
+  const acaba = Date.now() + orcamentoMs;
   const resultado = {
     loja: loja.key,
     detectados: 0, processados: 0, sucessos: 0, erros: 0, detalhes: []
@@ -227,7 +267,7 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
   const mapa = new Map();
   for (const p of pendentesNf) mapa.set(p.order_sn, p);
   for (const p of readyToShip) if (!mapa.has(p.order_sn)) mapa.set(p.order_sn, p);
-  const listaPedidos = Array.from(mapa.values());
+  const listaPedidos = porEspera(loja.key, Array.from(mapa.values()));
 
   if (listaPedidos.length === 0) {
     console.log(`[sync-engine][${loja.key}] Nenhum pedido pendente (NF ou envio)`);
@@ -247,15 +287,12 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
   /* 28/12 (Codex A256): quem envia cada pedido, em lote, antes de mexer em qualquer um */
   const logistica = typeof shopee.logisticaDosPedidos === 'function' ? await shopee.logisticaDosPedidos(loja, listaPedidos.map(p => p.order_sn)) : null;
 
-  for (const ped of listaPedidos) {
-    const orderSn = ped.order_sn;
-    resultado.processados++;
+  /* o resultado de um pedido, no resumo e no registro */
+  let pausa = null;
+  const tentar = async (orderSn, fn) => {
     try {
-      if (await log.jaSincronizado(orderSn, 6)) {
-        resultado.detalhes.push({ order_sn: orderSn, status: 'ja_sincronizado_recente' });
-        continue;
-      }
-      const r = await processarPedido(loja, orderSn, { acharNaJanela, logistica });
+      const r = await fn();
+      if (!r) return;   // (ficou esperando a validacao)
       if (r.status === 'sucesso') {
         resultado.sucessos++;
       } else {
@@ -268,26 +305,80 @@ async function cicloLoja(loja, { dryRun = false } = {}) {
       }
       resultado.detalhes.push(r);
     } catch (e) {
+      if (e && e.codigo === 'bling_em_pausa') { pausa = e; return; }   // (A277) nao e falha do pedido: ele fica pro proximo ciclo
       console.error(`[sync-engine][${loja.key}] Erro processando ${orderSn}:`, e.message);
       resultado.erros++;
       resultado.detalhes.push({ order_sn: orderSn, status: 'erro', erro: e.message });
       await log.logSync({ order_sn: orderSn, loja: loja.key, status: 'erro', etapa: 'sync', erro: e.message });
     }
-    await new Promise(r => setTimeout(r, 2000));
+  };
+  /* os que subiram a NF e esperam a Shopee validar, na ordem em que ficam prontos */
+  const validando = [];
+  const organizarOsProntos = async (esperar) => {
+    while (validando.length && (esperar || validando[0].validaEm <= Date.now())) {
+      const v = validando.shift();
+      if (v.validaEm > Date.now()) await dorme(v.validaEm - Date.now());
+      await tentar(v.orderSn, () => organizarEnvio(loja, v.orderSn, v));
+    }
+  };
+
+  const vez = _ultimaVez.get(loja.key);
+  const adiar = (motivo) => { resultado.adiados = listaPedidos.length - resultado.processados; resultado.motivo_adiados = motivo; };
+  for (let i = 0; i < listaPedidos.length; i++) {
+    const orderSn = listaPedidos[i].order_sn;
+    await organizarOsProntos(false);
+    if (Date.now() >= acaba) { adiar('o tempo do ciclo acabou'); break; }
+    vez.set(orderSn, Date.now());
+    if (await log.jaSincronizado(orderSn, 6)) {
+      resultado.processados++;
+      resultado.detalhes.push({ order_sn: orderSn, status: 'ja_sincronizado_recente' });
+      continue;
+    }
+    await tentar(orderSn, async () => {
+      const a = await prepararNota(loja, orderSn, { acharNaJanela, logistica });
+      if (a.status) return a;
+      if (a.validaEm > Date.now()) { validando.push(Object.assign({ orderSn }, a)); validando.sort((x, y) => x.validaEm - y.validaEm); return null; }
+      return organizarEnvio(loja, orderSn, a);
+    });
+    if (pausa) {
+      /* (A277) o Bling pediu pausa nesta conta: cabe no tempo do ciclo, espera (e organiza os que ja tem a NF) e volta NESTE pedido; nao cabe,
+         ele e os que faltam ficam pro proximo ciclo */
+      const { ate, message } = pausa;
+      pausa = null;
+      vez.delete(orderSn);
+      if (!(ate < acaba)) { adiar(message); break; }
+      while (validando.length && validando[0].validaEm < ate) { await dorme(validando[0].validaEm - Date.now()); await organizarOsProntos(false); }
+      await dorme(ate - Date.now());
+      i--;
+      continue;
+    }
+    resultado.processados++;
+    await dorme(2000);
   }
+  await organizarOsProntos(true);
+  if (resultado.adiados) console.warn(`[sync-engine][${loja.key}] ${resultado.adiados} pedido(s) ficam pro proximo ciclo: ${resultado.motivo_adiados}`);
 
   console.log(`[sync-engine][${loja.key}] === Fim: ${resultado.sucessos} sucesso, ${resultado.erros} erros ===`);
   return resultado;
 }
 
 // Ciclo de TODAS as lojas configuradas (usado pelo cron).
-async function cicloTodasLojas({ dryRun = false } = {}) {
+async function cicloTodasLojas({ dryRun = false, orcamentoMs } = {}) {
   const lojas = lojasConfiguradas();
   const resultado = { inicio: new Date().toISOString(), lojas: {} };
 
-  for (const loja of lojas) {
-    resultado.lojas[loja.key] = await cicloLoja(loja, { dryRun });
-  }
+  /* (A275) as lojas ao mesmo tempo, cada uma com a trava dela; o erro de uma nao tira as outras */
+  await Promise.all(lojas.map(async (loja) => {
+    const soltar = dryRun ? () => {} : trava.pegar(loja.key, 'ciclo automático');
+    if (!soltar) {
+      resultado.lojas[loja.key] = { loja: loja.key, ocupada: trava.quemOcupa(loja.key) };
+      console.log(`[sync-engine][${loja.key}] ocupada (${(trava.quemOcupa(loja.key) || {}).quem}): fica pro proximo disparo`);
+      return;
+    }
+    try { resultado.lojas[loja.key] = await cicloLoja(loja, { dryRun, orcamentoMs }); }
+    catch (e) { console.error(`[sync-engine][${loja.key}] ciclo falhou:`, e.message); resultado.lojas[loja.key] = { loja: loja.key, erro_geral: e.message }; }
+    finally { soltar(); }
+  }));
 
   resultado.fim = new Date().toISOString();
   return resultado;

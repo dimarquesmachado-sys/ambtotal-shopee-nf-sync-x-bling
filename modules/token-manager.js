@@ -40,7 +40,7 @@ async function refreshBlingToken(loja) {
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
   const response = await fetch('https://api.bling.com.br/Api/v3/oauth/token', {
-    method: 'POST',
+    method: 'POST', timeout: 90000,   // 28/12 (Codex A275): prazo largo — o login e de uso unico
     headers: {
       'Authorization': `Basic ${credentials}`,
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -80,7 +80,7 @@ async function setupBlingWithCode(loja, authCode) {
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
   const response = await fetch('https://api.bling.com.br/Api/v3/oauth/token', {
-    method: 'POST',
+    method: 'POST', timeout: 90000,   // 28/12 (Codex A275): prazo largo — o login e de uso unico
     headers: {
       'Authorization': `Basic ${credentials}`,
       'Content-Type': 'application/x-www-form-urlencoded',

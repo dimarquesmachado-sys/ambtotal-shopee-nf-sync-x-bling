@@ -38,6 +38,7 @@ function semSegredoNoErro(e) {
 }
 /* o fetch das chamadas à Shopee: o mesmo node-fetch, com o erro (de rede e de leitura do corpo) limpo */
 async function fetchSemSegredoNoErro(url, opcoes) {
+  opcoes = Object.assign({ timeout: 30000 }, opcoes);   // 28/12 (Codex A275): toda chamada tem prazo — listagem, detalhe e envio da NF nao tinham
   let resp;
   try { resp = await fetch(url, opcoes); } catch (e) { throw semSegredoNoErro(e); }
   for (const metodo of ['json', 'text', 'buffer', 'arrayBuffer']) {
@@ -174,7 +175,7 @@ async function refreshShopeeToken(loja) {
   };
 
   const response = await fetchSemSegredoNoErro(url, {
-    method: 'POST',
+    method: 'POST', timeout: 90000,   // (o login e de uso unico: prazo largo, pra nao largar uma renovacao que a Shopee ja fez)
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
@@ -402,7 +403,7 @@ async function uploadInvoice(loja, orderSn, xmlConteudo, chaveAcesso, numeroNf) 
 
   const url = `${SHOPEE_BASE}${apiPath}?${queryParams}`;
   const response = await fetchSemSegredoNoErro(url, {
-    method: 'POST',
+    method: 'POST', timeout: 60000,
     headers: form.getHeaders(),
     body: form
   });

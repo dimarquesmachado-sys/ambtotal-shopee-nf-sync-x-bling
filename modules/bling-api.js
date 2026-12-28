@@ -15,15 +15,46 @@ const blingAgent = new https.Agent({ keepAlive: false, family: 4 });
 // Throttle: o Bling permite no maximo 3 req/seg. Garantimos um intervalo
 // minimo entre chamadas (fila simples) pra nunca estourar o limite.
 const MIN_INTERVALO_MS = 400; // ~2.5 req/seg, com folga
-let ultimaChamada = 0;
-
-async function aguardarThrottle() {
-  const agora = Date.now();
-  const desde = agora - ultimaChamada;
-  if (desde < MIN_INTERVALO_MS) {
-    await new Promise(r => setTimeout(r, MIN_INTERVALO_MS - desde));
+/* 28/12/2026 (Codex A277 — "A espera local permite rajadas e ignora o prazo do Bling"): eram dois furos, e os dois gastavam cota justo com o
+   porteiro fora do ar:
+     · a espera era calculada sobre a ultima chamada, igual pra todas as que chegavam juntas: cinco saiam no mesmo milissegundo. Agora cada
+       chamada RESERVA o horario dela na fila da CONTA (o limite do Bling e por conta: uma loja nao atrasa a outra);
+     · no 429 o Bling diz quanto esperar (`Retry-After`), e aqui eram sempre 1,2 s. Agora a conta inteira para pelo prazo dele. Pausa maior
+       que o que a chamada pode esperar (1 min, o de sempre) nao segura ninguem: sobe `bling_em_pausa`, e o ciclo deixa o resto pra proxima. */
+const MAX_ESPERA_MS = 60000;
+const PAUSA_TETO_MS = 3600000;
+const PAUSA_CURTA_MS = 5000;   // pausa curta todo mundo espera, mesmo quem ja gastou o tempo dele na fila
+const _contas = new Map();   // conta → { proximo, pausaAte }
+const contaDe = (loja) => { const k = String((loja && loja.key) || '?'); if (!_contas.has(k)) _contas.set(k, { proximo: 0, pausaAte: 0 }); return _contas.get(k); };
+const dorme = (ms) => new Promise((r) => setTimeout(r, ms));
+function pausarConta(loja, ms) { const c = contaDe(loja); c.pausaAte = Math.max(c.pausaAte, Date.now() + Math.min(Math.max(Number(ms) || 0, 0), PAUSA_TETO_MS)); }
+/* o Retry-After: segundos, ou a data. → ms | null */
+function prazoDoBling(v) {
+  const t = String(v == null ? '' : v).trim();
+  if (!t) return null;
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t) * 1000;
+  const d = Date.parse(t);
+  return Number.isFinite(d) ? Math.max(0, d - Date.now()) : null;
+}
+async function esperarPausa(loja, limite) {
+  const c = contaDe(loja);
+  while (c.pausaAte > Date.now()) {
+    if (c.pausaAte > Math.max(limite, Date.now() + PAUSA_CURTA_MS)) {
+      const s = Math.ceil((c.pausaAte - Date.now()) / 1000);
+      throw Object.assign(new Error(`[${loja.key}] o Bling pediu pausa nesta conta (faltam ${s} s) — fica pra proxima vez`), { codigo: 'bling_em_pausa', ate: c.pausaAte });
+    }
+    await dorme(c.pausaAte - Date.now());
   }
-  ultimaChamada = Date.now();
+}
+async function aguardarVez(loja, limite) {
+  const c = contaDe(loja);
+  for (;;) {
+    await esperarPausa(loja, limite);
+    const vez = Math.max(Date.now(), c.proximo);
+    c.proximo = vez + MIN_INTERVALO_MS;
+    if (vez > Date.now()) await dorme(vez - Date.now());
+    if (c.pausaAte <= Date.now()) return;   // (um 429 chegou enquanto esta esperava na fila: espera a pausa e pega outro horario)
+  }
 }
 
 // 13/10 (dono: 'descobre' quem consome a cota do Bling) — este servico chamava o Bling das 3 lojas DIRETO, sem passar
@@ -43,22 +74,25 @@ async function ritmoChamar(rota, params) {
     return await r.json();
   } catch (e) { ritmoForaAte = Date.now() + 30000; return null; }
 }
-async function pedirVez(loja) {
-  const ate = Date.now() + 60000;   // nunca segura uma NF mais de 1 min esperando a vez (falha aberta)
+async function pedirVez(loja, ate) {   // nunca segura uma NF mais de 1 min esperando a vez (falha aberta)
   while (Date.now() < ate) {
     const r = await ritmoChamar('permissao', { conta: loja.key });
     if (!r || r.ok) return (r && r.ficha) || null;
+    /* 28/12 (A277): a conta esta em pausa por 429 (de qualquer servico) — vale aqui tambem, inteira: antes, passado 1 min, chamava mesmo assim.
+       (a "cota diaria" do porteiro e outra coisa: segue como era, falha aberta) */
+    if (r.pausa_s && /^pausa/i.test(String(r.motivo || ''))) { pausarConta(loja, r.pausa_s * 1000); await esperarPausa(loja, ate); continue; }
     const ms = r.esperar_ms || (r.pausa_s ? r.pausa_s * 1000 : 500);
     await new Promise(res => setTimeout(res, Math.min(Math.max(ms, 50), 10000)));
   }
   return null;
 }
-async function blingFetch(loja, url, options = {}, tentativa = 1) {
+async function blingFetch(loja, url, options = {}, tentativa = 1, limite = Date.now() + MAX_ESPERA_MS) {
   // Codex #28: o token (que pode ser renovado pela rede) vem ANTES da vez — a vez vale pra chamada que sai logo em seguida
   let token = await getValidBlingToken(loja);
-  let ficha = await pedirVez(loja);   // 13/10: vez no porteiro (sem env: nada muda)
-  await aguardarThrottle();
+  let ficha = await pedirVez(loja, limite);   // 13/10: vez no porteiro (sem env: nada muda)
+  await aguardarVez(loja, limite);
   let response = await fetch(url, {
+    timeout: 30000,   // 28/12 (A275): sem prazo, uma resposta que nao vinha segurava o ciclo inteiro
     ...options,
     headers: {
       ...options.headers,
@@ -71,9 +105,10 @@ async function blingFetch(loja, url, options = {}, tentativa = 1) {
   if (response.status === 401) {
     console.log(`[bling-api][${loja.key}] 401 recebido, forcando refresh token`);
     const newTokens = await refreshBlingToken(loja);
-    ficha = await pedirVez(loja);   // Codex #28: a 2a chamada ao Bling (depois do refresh) tambem pede a vez
-    await aguardarThrottle();
+    ficha = await pedirVez(loja, limite);   // Codex #28: a 2a chamada ao Bling (depois do refresh) tambem pede a vez
+    await aguardarVez(loja, limite);
     response = await fetch(url, {
+      timeout: 30000,
       ...options,
       headers: {
         ...options.headers,
@@ -84,16 +119,19 @@ async function blingFetch(loja, url, options = {}, tentativa = 1) {
     });
   }
 
-  // 429 = rate limit. Espera 1.2s e tenta de novo (ate 3 vezes).
+  // 429 = rate limit: a conta para pelo prazo que o Bling pediu (sem prazo, 1,2 s) e tenta de novo (ate 3 vezes).
+  if (response.status === 429) {
+    const prazo = prazoDoBling(response.headers.get('retry-after'));
+    pausarConta(loja, prazo == null ? 1200 : prazo);
+  }
   if (response.status === 429) {   // 13/10: o porteiro fica sabendo (e os outros servicos recuam junto)
     ritmoChamar('aviso-429', { conta: loja.key, retry_after_s: response.headers.get('retry-after') || '', ficha: ficha || '' }).catch(() => {});
   } else if (response.ok && ficha) {
     ritmoChamar('aviso-ok', { conta: loja.key, ficha }).catch(() => {});
   }
   if (response.status === 429 && tentativa <= 3) {
-    console.log(`[bling-api][${loja.key}] 429 rate limit, tentativa ${tentativa}, aguardando 1.2s`);
-    await new Promise(r => setTimeout(r, 1200));
-    return blingFetch(loja, url, options, tentativa + 1);
+    console.log(`[bling-api][${loja.key}] 429 rate limit, tentativa ${tentativa}, aguardando ${Math.ceil(Math.max(0, contaDe(loja).pausaAte - Date.now()) / 1000)}s`);
+    return blingFetch(loja, url, options, tentativa + 1, limite);
   }
 
   return response;
@@ -335,5 +373,6 @@ module.exports = {
   buscarNfPorPedido,
   buscarNfPorId,
   baixarXmlAutorizado,
-  blingFetch
+  blingFetch,
+  prazoDoBling
 };
