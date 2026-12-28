@@ -43,14 +43,14 @@ function anotar(lojaKey, r) {
     if (!d || !d.order_sn) continue;
     if (resolvido(d)) { delete pend[d.order_sn]; continue; }
     const p = pend[d.order_sn] || { desde: agora };
-    pend[d.order_sn] = { desde: p.desde, status: d.status, desde_status: p.status === d.status ? p.desde_status : agora, detalhe: String(d.detalhe || d.erro || '').slice(0, 240) || undefined, visto_em: agora };
+    pend[d.order_sn] = { desde: p.desde, status: d.status, desde_status: p.status === d.status ? p.desde_status : agora, detalhe: String(d.detalhe || d.erro || '').slice(0, 240) || undefined, visto_em: agora, continua_de: d.continua_de || undefined,   /* (A261) a pagina do Bling de onde o proximo ciclo segue */ aberto: p.aberto };
   }
   const tratados = new Set((r.detalhes || []).map((d) => d && d.order_sn));
   for (const sn of naLista) if (!tratados.has(sn) && !pend[sn]) pend[sn] = { desde: agora, status: 'adiado', desde_status: agora, visto_em: agora };
   /* saiu das listas: só sai daqui quando a Shopee DIZ que o pedido andou (enviado, cancelado…). Com mais de 7 dias ele some das listas e continua parado */
   for (const [sn, st] of Object.entries(r.fora_da_lista || {})) {
     if (!pend[sn] || naLista.has(sn) || tratados.has(sn)) continue;
-    if (st === 'fechado') delete pend[sn]; else pend[sn] = Object.assign({}, pend[sn], { perguntado_em: agora });   // (é a vez dos outros no próximo ciclo)
+    if (st === 'fechado') delete pend[sn]; else pend[sn] = Object.assign({}, pend[sn], { perguntado_em: agora }, st === 'aberto' ? { aberto: true } : {});   // (é a vez dos outros no próximo ciclo; o aberto volta pra fila do motor — A262)
   }
   const completo = leuTudo && !r.erro_geral && !r.adiados;
   const est = {
@@ -93,6 +93,6 @@ function resumo(loja, { agora = Date.now(), noArDesde = 0 } = {}) {
     alertas,
   };
 }
-const MOTIVO = { sem_nf_bling: 'sem nota no Bling', pedido_bling_nao_encontrado: 'não achei o pedido no Bling', aguardando_prontidao: 'a Shopee ainda não liberou o envio', envio_incerto: 'o envio ficou sem confirmação', impedido_cancelamento: 'o cancelamento foi pedido e ainda não teve resposta', adiado: 'ainda não chegou a vez dele' };
+const MOTIVO = { busca_bling_incompleta: 'a lista do Bling é grande e a busca ainda não chegou nele', sem_nf_bling: 'sem nota no Bling', pedido_bling_nao_encontrado: 'não achei o pedido no Bling', aguardando_prontidao: 'a Shopee ainda não liberou o envio', envio_incerto: 'o envio ficou sem confirmação', impedido_cancelamento: 'o cancelamento foi pedido e ainda não teve resposta', adiado: 'ainda não chegou a vez dele' };
 
 module.exports = { anotar, resumo, ler, ESPERA_PESSOA, LIMITES };

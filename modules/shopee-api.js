@@ -249,7 +249,7 @@ async function shopeeApiCall(loja, apiPath, method = 'GET', body = null, extraQu
        sem ele, o erro sobe como sempre (o cron de NF/envio quer saber).
    `opts.ini`/`opts.fim` (epoch s): refazer SÓ um trecho, em vez dos `diasAtras`. */
 async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {}) {
-  const porAtualizacao = opts.porAtualizacao !== false && String(orderStatus).toUpperCase() === 'CANCELLED';
+  const porAtualizacao = opts.porAtualizacao === true || (opts.porAtualizacao !== false && String(orderStatus).toUpperCase() === 'CANCELLED');
   const fim0 = Number(opts.fim) > 0 ? Math.floor(Number(opts.fim)) : Math.floor(Date.now() / 1000);
   const ini0 = Number(opts.ini) > 0 ? Math.floor(Number(opts.ini)) : fim0 - (Math.max(1, diasAtras) * 86400);
   const JANELA = 15 * 86400;                       /* teto da Shopee */
@@ -323,14 +323,24 @@ async function _listarPedidosBruto(loja, orderStatus, timeFrom, timeTo, cursor, 
   };
 }
 
+/* 28/12/2026 (Codex A262): pela data da ATUALIZACAO, e nao da compra — a venda de 8 dias que ficou pronta hoje tambem vem (e toda compra dos ultimos
+   N dias foi atualizada neles: nenhuma sai). Se a Shopee recusar a busca assim, a de sempre, pela compra: a operacao nao para por isso. */
+async function _listarDoMotor(loja, status, dias) {
+  try { return await listarPedidosPorStatus(loja, status, dias, { porAtualizacao: true }); }
+  catch (e) {
+    console.warn(`[shopee-api][${loja.key}] ${status} pela data da atualizacao falhou (${String(e.message || e).slice(0, 160)}): lendo pela da compra`);
+    return listarPedidosPorStatus(loja, status, dias);
+  }
+}
+
 // Pedidos aguardando NF (precisam ter a NF enviada)
 async function listarPedidosPendentesNf(loja, diasAtras = 7) {
-  return listarPedidosPorStatus(loja, 'INVOICE_PENDING', diasAtras);
+  return _listarDoMotor(loja, 'INVOICE_PENDING', diasAtras);
 }
 
 // Pedidos prontos pra enviar (ja tem NF, podem precisar organizar envio/coleta)
 async function listarPedidosReadyToShip(loja, diasAtras = 7) {
-  return listarPedidosPorStatus(loja, 'READY_TO_SHIP', diasAtras);
+  return _listarDoMotor(loja, 'READY_TO_SHIP', diasAtras);
 }
 
 /* o volume já foi organizado? A Shopee marca `is_shipment_arranged`, ou o estado dele já passou da organização (coletado, entregue…) */

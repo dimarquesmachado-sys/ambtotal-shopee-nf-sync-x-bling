@@ -98,8 +98,8 @@ const avisos = (o) => E.resumo(amb, o).alertas.map((a) => a.tipo);
   recua(61 * MIN); E.anotar('amb', { listas: { aguardando_nf: null, prontos: null }, na_lista: ['Q1'], detalhes: [], adiados: 1, motivo_adiados: 'o Bling pediu pausa' });
   assert.ok(/o ciclo não dá conta de todos: 1 pedido\(s\).*o Bling pediu pausa/.test(E.resumo(amb).alertas[0].texto), JSON.stringify(E.resumo(amb).alertas));
   /* o ciclo que quebra no meio; o estado ilegível; e a consulta sem mexer em nada */
-  const bl = require.cache[MOD('bling-api.js')].exports, cb = bl.criarBuscaPorJanela; bl.criarBuscaPorJanela = () => { throw new Error('quebrou aqui'); };
-  await ciclo({ nf: { amb: ['P6'] } }); bl.criarBuscaPorJanela = cb; recua(31 * MIN);
+  const sh = require.cache[MOD('shopee-api.js')].exports, cb = sh.logisticaDosPedidos; sh.logisticaDosPedidos = async () => { throw new Error('quebrou aqui'); };
+  await ciclo({ nf: { amb: ['P6'] } }); sh.logisticaDosPedidos = cb; recua(31 * MIN);
   assert.ok(/^o ciclo parou no meio: quebrou aqui \(desde/.test(E.resumo(amb).alertas[0].texto), JSON.stringify(E.resumo(amb).alertas));
   fs.writeFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), '{cort'); assert.strictEqual(E.resumo(amb).pendentes.total, 0); await ciclo({}); assert.ok(E.resumo(amb).ultimo_completo);
   recua(5000); const antes = fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'); await engine.cicloTodasLojas({ dryRun: true }); assert.strictEqual(fs.readFileSync(path.join(dir, 'amb', 'estado-ciclo.json'), 'utf8'), antes);
