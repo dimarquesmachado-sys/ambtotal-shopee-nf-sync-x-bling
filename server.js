@@ -681,8 +681,13 @@ app.get('/:loja/interno/indice-status', resolverLoja, async (req, res) => {
     idade_min: Math.round((Date.now() - idx.ts) / 60000),
     total_cancelados: idx.total,
     com_remessa_real: idx.comRemessa,
-    nunca_postaram: idx.total - (idx.comRemessa || 0),
+    nunca_postaram: idx.nuncaPostaram,   // (A268) so os que a Shopee detalhou e disse que nao postaram
+    sem_detalhe: idx.semDetalhe,         //        estes nao se sabe: o detalhe nao foi lido
     com_tracking: idx.comTracking,
+    incompleto: (idx.incompleto || []).length ? idx.incompleto : undefined,
+    ultimo_integro_em: idx.ultimo_integro_em ? new Date(idx.ultimo_integro_em).toISOString() : null,
+    vindos_do_anterior: idx.do_anterior || 0,
+    cobertura: idx.cobertura,
     dias: idx.dias,
     duracao_construcao_seg: idx.duracaoSeg || null,
   });
@@ -1275,17 +1280,19 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
       if (!alvoTrk || alvoTrk.length < 8) {
         return res.json({ ok: true, encontrado: false, motivo: 'tracking invalido' });
       }
-      const diasIdx = Math.min(90, parseInt(req.query.dias, 10) || 60);
+      // (28/12, Codex A268) nunca menos que os 60 dias de sempre: uma consulta de janela curta trocava o indice de 60 dias pelo dela
+      const diasIdx = Math.max(60, Math.min(90, parseInt(req.query.dias, 10) || 60));
       let idx = (global._idxTrackingCancelados || {})[loja.key];
       // (A267) o indice que ficou INCOMPLETO vale 5 min, nao 30: e refeito logo, em vez de ficar meia hora com buraco
-      const idxVelho = !idx || (Date.now() - idx.ts) > ((idx.incompleto || []).length ? 5 : 30) * 60 * 1000;
+      const idxVelho = !idx || idx.dias < diasIdx || (Date.now() - idx.ts) > ((idx.incompleto || []).length ? 5 : 30) * 60 * 1000;
       if (idxVelho || req.query.refresh === '1') {
         idx = await construirIndiceTracking(loja, diasIdx);
       }
 
-      const ped = idx.mapa[alvoTrk];
+      let ped = idx.mapa[alvoTrk];
       if (!ped) {
-        const resumoIdx = { cancelados: idx.total, com_tracking: idx.comTracking, dias: idx.dias, sem_rastreio_por_erro: idx.sem_rastreio_por_erro || {} };
+        const resumoIdx = { cancelados: idx.total, com_tracking: idx.comTracking, dias: idx.dias, sem_rastreio_por_erro: idx.sem_rastreio_por_erro || {},
+          sem_detalhe: idx.semDetalhe || 0, cobertura: idx.cobertura, ultimo_integro_em: idx.ultimo_integro_em ? new Date(idx.ultimo_integro_em).toISOString() : null };
         // 23/12/2026 (Codex A267): "nao esta no indice" so e "nao existe" com o indice INTEIRO. Com trecho que a Shopee
         // nao deixou ler, o rastreio pode estar justamente no buraco: indisponivel, com a etapa.
         if ((idx.incompleto || []).length) {
@@ -1293,6 +1300,16 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
             erro: 'o indice dos pedidos cancelados esta incompleto — nao li ' + idx.incompleto.join(' | ') });
         }
         return res.json({ ok: true, encontrado: false, indice: resumoIdx, motivo: 'tracking nao esta entre os pedidos cancelados recentes' });
+      }
+      /* (A268) achado pelo rastreio, mas o indice nao tinha o detalhe do pedido (os itens): le agora — sem isto a resposta seria "nao
+         encontrado" pra um pacote que e da Shopee */
+      if (!ped._detalhe) {
+        const ro = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_detail', 'GET', null,
+          `order_sn_list=${encodeURIComponent(ped.order_sn)}&response_optional_fields=item_list,order_status,package_list`);
+        const lido = _consDev.lerPedido(ro, ped.order_sn);
+        if (lido.tipo !== 'pedido') return res.status(502).json({ ok: false, indisponivel: true, etapa: 'get_order_detail', order_sn: ped.order_sn, erro: 'achei o pedido ' + ped.order_sn + ' por este rastreio, mas nao consegui ler os itens: ' + (lido.erro || lido.motivo) });
+        ped = Object.assign(lido.ped, { _tracking: ped._tracking, _detalhe: true });
+        idx.mapa[alvoTrk] = ped;
       }
       const dev = montarDevolucaoDePedido(ped);
       return res.json({ ok: true, encontrado: !!dev, tipo: 'pedido_cancelado_via_tracking', devolucao: dev });

@@ -156,6 +156,15 @@ function estadoDizQueChegou(estado) { return TERMINOU.test(String(estado || '').
 
 // =============================================================================
 // O INDICE rastreio -> pedido cancelado (veio do server.js, igual — com as marcas de "incompleto" do A267).
+//
+// 28/12/2026 (Codex A268 — "Um índice parcial substitui o índice de rastreio válido"): com a Shopee recusando as chamadas, a construção
+// que saía vazia ou com buraco era publicada POR CIMA da boa: o pacote que ontem o bipe achava, hoje "não é Shopee". Agora:
+//   · a construção INCOMPLETA soma ao que já se sabia (rastreio de pedido cancelado não deixa de valer) e nunca apaga; só a INTEIRA
+//     troca o índice. Continua marcada `incompleto`: o que não está nela pede nova conferência (502), não é "não existe";
+//   · o pedido SEM DETALHE (a Shopee não deixou ler) vai mesmo assim pro rastreio — o estado do pacote dele é DESCONHECIDO, não
+//     "nunca postou" — e não entra na conta dos que nunca postaram;
+//   · `cobertura` diz o que cada etapa leu, e `ultimo_integro_em`, de quando é o último índice inteiro;
+//   · a queda da rede no meio da lista ou do detalhe é "não li" (antes estourava, e o bipe perdia até o que o índice já sabia).
 // Construcao pesada (lista + detail + get_tracking_number) roda em
 // background - pre-aquecida no boot e renovada a cada 25min. O bipe do
 // estoquista sempre encontra indice quente (~2s).
@@ -166,15 +175,19 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
   const FATIA_T = 14 * 86400;
   const detalhesPorSn = {};
   const incompleto = [];            // (A267) o que NAO deu pra ler: com isto, "nao esta no indice" nao e "nao existe"
+  const cobertura = { fatias: 0, fatias_lidas: 0, detalhes_pedidos: 0, detalhes_lidos: 0, rastreios_pedidos: 0, rastreios_respondidos: 0, rastreios_nao_consultados: 0 };   // (A268)
+  const pedir = async (ep, q) => { try { return await shopee.shopeeApiCall(loja, ep, 'GET', null, q); } catch (e) { return { ok: false, data: { error: 'rede', message: String((e && e.message) || e).slice(0, 120) } }; } };
   const semRastreioPorErro = {};    // (A267) codigo do erro da Shopee -> quantos pedidos ficaram sem rastreio por ele
   let fimT = agora;
   // 1) lista pedidos CANCELLED em fatias de 14d
   while (fimT > agora - diasIdx * 86400) {
     const iniT = Math.max(agora - diasIdx * 86400, fimT - FATIA_T);
     let cursor = '';
+    const antesDaFatia = incompleto.length;
+    cobertura.fatias++;
     for (let pg = 0; pg < 6; pg++) {
       await new Promise(s => setTimeout(s, 250));
-      const rl = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_list', 'GET', null,
+      const rl = await pedir('/api/v2/order/get_order_list',
         `time_range_field=create_time&time_from=${iniT}&time_to=${fimT}&page_size=100&order_status=CANCELLED${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
       if (!rl.ok) { incompleto.push('a lista dos cancelados: ' + erroDaShopee(rl.data)); break; }
       if (!Array.isArray(rl.data?.response?.order_list)) { incompleto.push('a lista dos cancelados: resposta sem a lista'); break; }
@@ -184,6 +197,7 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
       if (!cursor) { incompleto.push('a lista dos cancelados: a Shopee disse que tem mais e nao mandou o cursor'); break; }
       if (pg === 5) incompleto.push('a lista dos cancelados: mais de 600 num trecho de 14 dias (li so os 600 primeiros)');
     }
+    if (incompleto.length === antesDaFatia) cobertura.fatias_lidas++;
     fimT = iniT - 1;
   }
   // 2) detail em lotes de 50 - so pra montar itens (item_list/status).
@@ -198,13 +212,16 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
   for (let i = 0; i < sns.length; i += 50) {
     await new Promise(s => setTimeout(s, 300));
     const lote = sns.slice(i, i + 50);
-    const rd = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_detail', 'GET', null,
+    cobertura.detalhes_pedidos += lote.length;
+    const rd = await pedir('/api/v2/order/get_order_detail',
       `order_sn_list=${encodeURIComponent(lote.join(','))}&response_optional_fields=item_list,order_status,package_list`);
     if (!rd.ok) incompleto.push('o detalhe de ' + lote.length + ' pedido(s): ' + erroDaShopee(rd.data));
     else if (!Array.isArray(rd.data?.response?.order_list)) incompleto.push('o detalhe de ' + lote.length + ' pedido(s): resposta sem a lista');
     for (const ped of (rd.ok && Array.isArray(rd.data?.response?.order_list) ? rd.data.response.order_list : [])) {
       ped._tracking = null; // preenchido no passo 3 (fonte real)
+      ped._detalhe = true;  // (A268) este a Shopee detalhou; sem a marca, o estado do pacote e desconhecido
       detalhesPorSn[ped.order_sn] = ped; // enriquece com item_list/status
+      cobertura.detalhes_lidos++;
     }
   }
   // 3) get_tracking_number e a FONTE PRIMARIA do BR pros cancelados.
@@ -216,18 +233,24 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
   // pular os INVALID economiza a maioria das chamadas (construcao bem mais
   // rapida) sem perder nenhum pacote de verdade.
   const teveRemessa = (ped) => {
+    if (!ped._detalhe) return true;   // (A268) sem o detalhe nao da pra dizer que nunca postou: pergunta o rastreio
     const st = (ped.package_list || [])[0]?.logistics_status || '';
     // aceita qualquer status que NAO seja INVALID (failed, delivered-then-
     // returned, in transit reverso, etc) - so exclui o que nunca postou
     return st && st !== 'LOGISTICS_INVALID';
   };
-  const todosParaTrk = Object.values(detalhesPorSn).filter(p => p && teveRemessa(p));
+  /* (A268) os sem detalhe por ultimo; e, se a Shopee recusar o ACESSO no rastreio, nao insisto com eles (seriam centenas de chamadas
+     recusadas): ficam contados como nao consultados — o indice ja esta marcado como incompleto */
+  const todosParaTrk = Object.values(detalhesPorSn).filter(p => p && teveRemessa(p)).sort((a, b) => (b._detalhe ? 1 : 0) - (a._detalhe ? 1 : 0));
+  let acessoRecusado = false;
   const buscaTrk = async (ped, tentativa = 1) => {
+    if (acessoRecusado && !ped._detalhe) { cobertura.rastreios_nao_consultados++; return; }
+    if (tentativa === 1) cobertura.rastreios_pedidos++;
     try {
       const rt = await shopee.shopeeApiCall(loja, '/api/v2/logistics/get_tracking_number', 'GET', null,
         `order_sn=${encodeURIComponent(ped.order_sn)}`);
       const tn = rt.ok ? rt.data?.response?.tracking_number : null;
-      if (tn) { ped._tracking = tn; return; }
+      if (tn) { ped._tracking = tn; cobertura.rastreios_respondidos++; return; }
       // rate limit / erro transitorio -> 1 retry apos pausa
       const msg = JSON.stringify(rt.data || {});
       if (tentativa === 1 && /rate|limit|too many|busy/i.test(msg)) {
@@ -239,8 +262,9 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
       if (!rt.ok) {
         const cod = String((rt.data && rt.data.error) || 'sem codigo').slice(0, 60);
         semRastreioPorErro[cod] = (semRastreioPorErro[cod] || 0) + 1;
-        if (falhaDeAcesso(rt.data)) incompleto.push('o rastreio de pedido(s) cancelado(s): ' + erroDaShopee(rt.data));
+        if (falhaDeAcesso(rt.data)) { acessoRecusado = true; incompleto.push('o rastreio de pedido(s) cancelado(s): ' + erroDaShopee(rt.data)); return; }
       }
+      cobertura.rastreios_respondidos++;   // (a Shopee respondeu sobre este pedido: nao tem rastreio)
     } catch (e) {
       if (tentativa === 1) { await new Promise(s => setTimeout(s, 1200)); return buscaTrk(ped, 2); }
       incompleto.push('o rastreio de pedido(s) cancelado(s): ' + String((e && e.message) || e).slice(0, 120));
@@ -258,13 +282,29 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
       mapa[String(ped._tracking).toUpperCase().replace(/[^A-Z0-9]/g, '')] = ped;
     }
   }
-  const comRemessa = Object.values(detalhesPorSn).filter(p => p && teveRemessa(p)).length;
+  const todos = Object.values(detalhesPorSn).filter(Boolean);
+  const semDetalhe = todos.filter(p => !p._detalhe).length;                          // (A268) nao se sabe se postaram
+  const comRemessa = todos.filter(p => p._detalhe && teveRemessa(p)).length;
   const idx = { ts: Date.now(), mapa, total: sns.length, comTracking: Object.keys(mapa).length, dias: diasIdx, duracaoSeg: Math.round((Date.now() - _t0) / 1000), _hidratados: Object.values(detalhesPorSn).filter(p => p && p.item_list).length, comRemessa,
+    semDetalhe, nuncaPostaram: todos.length - comRemessa - semDetalhe, cobertura,
     incompleto: [...new Set(incompleto)].slice(0, 6), sem_rastreio_por_erro: semRastreioPorErro };
   if (!global._idxTrackingCancelados) global._idxTrackingCancelados = {};
-  global._idxTrackingCancelados[loja.key] = idx;
-  console.log(`[indice-tracking][${loja.key}] ${idx.comTracking}/${comRemessa} com rastreio (de ${sns.length} cancelados, ${sns.length - comRemessa} nunca postaram) em ${idx.duracaoSeg}s` + (idx.incompleto.length ? ' — INCOMPLETO: ' + idx.incompleto.join(' | ') : ''));
-  return idx;
+  const publicado = publicarIndice(global._idxTrackingCancelados[loja.key] || null, idx, _t0);
+  global._idxTrackingCancelados[loja.key] = publicado;
+  console.log(`[indice-tracking][${loja.key}] ${idx.comTracking}/${comRemessa} com rastreio (de ${sns.length} cancelados, ${idx.nuncaPostaram} nunca postaram${semDetalhe ? ', ' + semDetalhe + ' sem detalhe' : ''}) em ${idx.duracaoSeg}s` + (idx.incompleto.length ? ' — INCOMPLETO: ' + idx.incompleto.join(' | ') : ''));
+  return publicado;
+}
+/* (A268) o que passa a valer: a construcao INTEIRA troca o indice; a incompleta soma ao anterior, sem apagar nada. Outra construcao
+   inteira que terminou enquanto esta (incompleta) rodava e mais nova que ela: fica a outra. */
+function publicarIndice(anterior, novo, comecouEm) {
+  if (!novo.incompleto.length) { novo.ultimo_integro_em = novo.ts; novo.do_anterior = 0; return novo; }
+  if (anterior && !anterior.incompleto.length && anterior.ts > comecouEm) return anterior;
+  const mapa = Object.assign({}, (anterior && anterior.mapa) || {});
+  for (const k of Object.keys(novo.mapa)) if (novo.mapa[k]._detalhe || !mapa[k] || !mapa[k]._detalhe) mapa[k] = novo.mapa[k];   // (o sem detalhe nao troca o detalhado)
+  novo.do_anterior = Object.keys(mapa).length - Object.keys(novo.mapa).length;
+  novo.mapa = mapa;
+  novo.ultimo_integro_em = (anterior && anterior.ultimo_integro_em) || null;
+  return novo;
 }
 
-module.exports = { construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee, escolherDevolucao, donaDoDetalhe, horaDaChegada, estadoDizQueChegou };
+module.exports = { publicarIndice, construirIndiceTracking, lerPedido, falhaDaChegada, listaCortada, falhaDeAcesso, erroDaShopee, escolherDevolucao, donaDoDetalhe, horaDaChegada, estadoDizQueChegou };
