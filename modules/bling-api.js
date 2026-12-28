@@ -104,7 +104,7 @@ async function blingFetch(loja, url, options = {}, tentativa = 1, limite = Date.
 
   if (response.status === 401) {
     console.log(`[bling-api][${loja.key}] 401 recebido, forcando refresh token`);
-    const newTokens = await refreshBlingToken(loja);
+    const newTokens = await refreshBlingToken(loja, token);   // (28/12, A281) outra rotina já renovou? usa o dela, sem gastar outro
     ficha = await pedirVez(loja, limite);   // Codex #28: a 2a chamada ao Bling (depois do refresh) tambem pede a vez
     await aguardarVez(loja, limite);
     response = await fetch(url, {

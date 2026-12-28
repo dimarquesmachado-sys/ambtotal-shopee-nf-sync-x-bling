@@ -79,6 +79,15 @@ app.get('/', (req, res) => {
   });
 });
 
+/* 28/12/2026 (Codex A276, A281): como está cada loja — o último ciclo (e o último completo), os pedidos que ficaram pra trás com a idade e o
+   motivo, e o que precisa de alguém (`alertas`). É o que o Mover lê pra avisar o dono. Sem dado de comprador. */
+const _estadoCiclo = require('./modules/estado-do-ciclo');
+const NO_AR_DESDE = Date.now();
+app.get('/estado-ciclo', (req, res) => {
+  if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave invalida' });
+  const lojas = lojasConfiguradas().map((l) => _estadoCiclo.resumo(l, { noArDesde: NO_AR_DESDE }));
+  res.json({ ok: true, em: new Date().toISOString(), alertas: [].concat(...lojas.map((l) => l.alertas.map((a) => Object.assign({ loja: l.loja, nome: l.nome }, a)))), lojas });
+});
 app.get('/health', (req, res) => res.json({ ok: true, ts: new Date().toISOString() }));
 
 // =============================================================================
@@ -755,6 +764,7 @@ app.post('/:loja/setup-bling', resolverLoja, async (req, res) => {
   }
 });
 
+const _login = require('./modules/login-da-loja');
 async function exchangeShopeeCode(loja, code, shopId) {
   const partnerId = parseInt(loja.shopee.partnerId);
   const partnerKey = loja.shopee.partnerKey;
@@ -769,15 +779,9 @@ async function exchangeShopeeCode(loja, code, shopId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code, shop_id: parseInt(shopId), partner_id: partnerId })
   });
-  const data = await r.json();
-  if (data.error) throw new Error(JSON.stringify(data));
-
-  const tokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    shop_id: String(shopId),
-    expires_at: Date.now() + (data.expire_in * 1000) - 60000
-  };
+  const data = await r.json().catch(() => null);
+  if (!data || data.error) throw new Error(_login.motivoDaRecusa(data, r.status));
+  const tokens = Object.assign({ shop_id: String(shopId) }, _login.conferirResposta(data, { prazo: 'expire_in', antigo: null, status: r.status }).tokens);   // (28/12, A281)
   shopee.saveShopeeTokens(loja, tokens);
   return tokens;
 }
@@ -1628,12 +1632,10 @@ app.get('/logs', async (req, res) => {
        nenhum — agora o disco cobre, e a resposta diz de ONDE veio. */
     /* Codex #14: preferir o Supabase quando ele tem QUALQUER linha escondia o evento cujo
        insert falhou — que fica só no disco e é exatamente o que se quer ver numa pane
-       parcial. As duas fontes são UNIDAS, sem duplicar (chave: order_sn + etapa + minuto). */
+       parcial. As duas fontes são UNIDAS, sem duplicar. */
     const doDisco = log.lerLogDoDisco(limit * 2);
     const supa = Array.isArray(r) ? r : [];
-    const chave = (x) => [x.order_sn, x.etapa, String(x.criado_em || '').slice(0, 16)].join('|');
-    const vistos = new Set(supa.map(chave));
-    const soDoDisco = doDisco.filter(x => !vistos.has(chave(x)));
+    const soDoDisco = log.unirRegistros(supa, doDisco);   /* (28/12, A278) por loja, e sem juntar duas tentativas do mesmo minuto */
     const todos = supa.concat(soDoDisco)
       .sort((a, b) => String(b.criado_em || '').localeCompare(String(a.criado_em || '')))
       .slice(0, limit);

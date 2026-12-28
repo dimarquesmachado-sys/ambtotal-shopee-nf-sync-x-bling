@@ -120,9 +120,10 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {
 }
 
 // =============================================================================
-// TOKEN MANAGEMENT (por loja)
+// TOKEN MANAGEMENT (por loja) — a renovação mora em login-da-loja.js
 // =============================================================================
 
+const login = require('./login-da-loja');
 function ensureDir(file) {
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -130,6 +131,8 @@ function ensureDir(file) {
 
 function loadShopeeTokens(loja) {
   const file = loja.shopee.tokenFile;
+  const guardado = login.daMemoria({ arquivo: file, gravar: (t) => saveShopeeTokens(loja, t) });
+  if (guardado) return guardado;
   ensureDir(file);
   if (!fs.existsSync(file)) {
     const initial = { access_token: '', refresh_token: '', shop_id: '', expires_at: 0 };
@@ -143,6 +146,7 @@ function saveShopeeTokens(loja, tokens) {
   const file = loja.shopee.tokenFile;
   ensureDir(file);
   require('./gravar-inteiro').gravarInteiro(file, JSON.stringify(tokens, null, 2));   /* 26/12: uma queda no meio não estraga o login */
+  login.gravou(file);
 }
 
 function generateSign(loja, apiPath, timestamp, accessToken = null, shopId = null) {
@@ -156,8 +160,11 @@ function generateSign(loja, apiPath, timestamp, accessToken = null, shopId = nul
   return crypto.createHmac('sha256', partnerKey).update(baseString).digest('hex');
 }
 
-async function refreshShopeeToken(loja) {
-  const tokens = loadShopeeTokens(loja);
+/* 28/12/2026 (Codex A281): uma renovação por conta (modules/login-da-loja.js). `recusado` = o login de acesso que venceu */
+function refreshShopeeToken(loja, recusado) {
+  return login.renovar({ loja: loja.key, qual: 'Shopee', arquivo: loja.shopee.tokenFile, ler: () => loadShopeeTokens(loja), gravar: (t) => saveShopeeTokens(loja, t), pedir: (tokens) => pedirRenovacaoShopee(loja, tokens) }, recusado);
+}
+async function pedirRenovacaoShopee(loja, tokens) {
   if (!tokens.refresh_token || !tokens.shop_id) {
     throw new Error(`[${loja.key}] Shopee tokens ausentes. Faca OAuth inicial via /${loja.key}/setup-shopee.`);
   }
@@ -180,25 +187,15 @@ async function refreshShopeeToken(loja) {
     body: JSON.stringify(body)
   });
 
-  const data = await response.json();
-  if (data.error) throw new Error(`[${loja.key}] Shopee refresh falhou: ${JSON.stringify(data)}`);
-
-  const newTokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    shop_id: tokens.shop_id,
-    expires_at: Date.now() + (data.expire_in * 1000) - 60000
-  };
-
-  saveShopeeTokens(loja, newTokens);
-  console.log(`[shopee-api][${loja.key}] Access token renovado`);
-  return newTokens;
+  const data = await response.json().catch(() => null);
+  if (!data || data.error || Number(response.status) > 299) throw new Error(`[${loja.key}] Shopee refresh falhou: ${login.motivoDaRecusa(data, response.status)}`);
+  return login.conferirResposta(data, { prazo: 'expire_in', antigo: tokens, status: response.status });
 }
 
 async function getValidShopeeToken(loja) {
   let tokens = loadShopeeTokens(loja);
   if (!tokens.access_token || Date.now() >= tokens.expires_at) {
-    tokens = await refreshShopeeToken(loja);
+    tokens = await refreshShopeeToken(loja, tokens.access_token);
   }
   return tokens;
 }

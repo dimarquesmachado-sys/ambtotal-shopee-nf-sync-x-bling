@@ -5,6 +5,7 @@
 const fetch = require('node-fetch');
 const fs = require('fs');
 const path = require('path');
+const login = require('./login-da-loja');   // 28/12 (Codex A281): uma renovação por conta, conferida, e que não se perde com o disco cheio
 
 function ensureDir(file) {
   const dir = path.dirname(file);
@@ -13,6 +14,8 @@ function ensureDir(file) {
 
 function loadTokens(loja) {
   const file = loja.bling.tokenFile;
+  const guardado = login.daMemoria({ arquivo: file, gravar: (t) => saveTokens(loja, t) });
+  if (guardado) return guardado;
   ensureDir(file);
   if (!fs.existsSync(file)) {
     const initial = { access_token: '', refresh_token: '', expires_at: 0 };
@@ -26,10 +29,14 @@ function saveTokens(loja, tokens) {
   const file = loja.bling.tokenFile;
   ensureDir(file);
   require('./gravar-inteiro').gravarInteiro(file, JSON.stringify(tokens, null, 2));   /* 26/12: uma queda no meio não estraga o login */
+  login.gravou(file);
 }
 
-async function refreshBlingToken(loja) {
-  const tokens = loadTokens(loja);
+/* `recusado` = o login de acesso que o Bling recusou (401) ou que venceu: se outra rotina já renovou depois dele, vale o renovado */
+function refreshBlingToken(loja, recusado) {
+  return login.renovar({ loja: loja.key, qual: 'Bling', arquivo: loja.bling.tokenFile, ler: () => loadTokens(loja), gravar: (t) => saveTokens(loja, t), pedir: (tokens) => pedirRenovacao(loja, tokens) }, recusado);
+}
+async function pedirRenovacao(loja, tokens) {
   const clientId = loja.bling.clientId;
   const clientSecret = loja.bling.clientSecret;
 
@@ -50,26 +57,15 @@ async function refreshBlingToken(loja) {
     body: `grant_type=refresh_token&refresh_token=${tokens.refresh_token}`
   });
 
-  const data = await response.json();
-  if (!response.ok || !data.access_token) {
-    throw new Error(`[${loja.key}] Refresh Bling falhou: ${JSON.stringify(data)}`);
-  }
-
-  const newTokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    expires_at: Date.now() + (data.expires_in * 1000) - 60000
-  };
-
-  saveTokens(loja, newTokens);
-  console.log(`[token-manager][${loja.key}] Bling token renovado`);
-  return newTokens;
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(`[${loja.key}] Refresh Bling falhou: ${login.motivoDaRecusa(data, response.status)}`);
+  return login.conferirResposta(data, { prazo: 'expires_in', antigo: tokens, status: response.status });
 }
 
 async function getValidBlingToken(loja) {
   let tokens = loadTokens(loja);
   if (!tokens.access_token || Date.now() >= tokens.expires_at) {
-    tokens = await refreshBlingToken(loja);
+    tokens = await refreshBlingToken(loja, tokens.access_token);
   }
   return tokens.access_token;
 }
@@ -90,16 +86,9 @@ async function setupBlingWithCode(loja, authCode) {
     body: `grant_type=authorization_code&code=${authCode}`
   });
 
-  const data = await response.json();
-  if (!response.ok || !data.access_token) {
-    throw new Error(`[${loja.key}] Setup Bling falhou: ${JSON.stringify(data)}`);
-  }
-
-  const newTokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    expires_at: Date.now() + (data.expires_in * 1000) - 60000
-  };
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(`[${loja.key}] Setup Bling falhou: ${login.motivoDaRecusa(data, response.status)}`);
+  const newTokens = login.conferirResposta(data, { prazo: 'expires_in', antigo: null, status: response.status }).tokens;
 
   saveTokens(loja, newTokens);
   return newTokens;
