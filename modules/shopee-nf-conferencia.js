@@ -90,6 +90,8 @@ function anotarNotaEnviada(lojaKey, orderSn, chave) {
   catch (e) { console.error('[nf-conferencia][' + lojaKey + '] nao gravei a nota enviada: ' + e.message); return false; }
 }
 function notaQueEnviamos(lojaKey, orderSn) { const x = lerProva(lojaKey)[orderSn]; return x && x.chave ? x.chave : null; }
+/* 28/12 (A275): quando ESTA nota subiu (ms), ou null — pro motor retomar da validação sem mandar o XML de novo */
+function quandoEnviamos(lojaKey, orderSn, chave) { const x = lerProva(lojaKey)[orderSn]; return x && x.chave && x.chave === soDigitos(chave) ? Number(x.em) || null : null; }
 
 /* ═══ A256 — QUEM ENVIA ESTE PEDIDO? ═══ */
 /* o detalhe do pedido na Shopee → { full: true | false, motivo } ou { full: false, desconhecido: true, motivo } (veio sem marcador nenhum) */
@@ -101,4 +103,4 @@ function quemEnvia(d) {
   return { full: marcas.some((t) => t.includes('fulfilled_by_shopee') || t.startsWith('full')), motivo: [...new Set(marcas)].join(' | ') };
 }
 
-module.exports = { estruturaDoXml, conferirXmlDaNf, lerRecusaDaNota, compararNota, anotarNotaEnviada, notaQueEnviamos, quemEnvia };
+module.exports = { estruturaDoXml, conferirXmlDaNf, lerRecusaDaNota, compararNota, anotarNotaEnviada, notaQueEnviamos, quandoEnviamos, quemEnvia };

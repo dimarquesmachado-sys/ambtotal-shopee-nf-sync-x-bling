@@ -185,6 +185,7 @@ shopee-nf-sync/
     ├── bling-api.js         # buscar pedido + baixar XML
     ├── shopee-api.js        # auth, listar, uploadInvoice, shipOrder
     ├── sync-engine.js       # ciclo completo + sincronizar 1
+    ├── trava-por-loja.js    # quem esta usando cada loja agora (ciclo, pedido unico, troca de NF) — uma nao segura a outra
     └── supabase-log.js      # logs (loja='AMBTotal' hardcoded)
 ```
 

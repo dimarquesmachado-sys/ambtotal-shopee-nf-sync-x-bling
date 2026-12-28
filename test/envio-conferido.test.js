@@ -59,7 +59,9 @@ const engine = require('../modules/sync-engine');
 const loja = require('../modules/lojas').getConfigLoja('amb');
 const conta = (re) => M.chamadas.filter((c) => re.test(c)).length;
 const escritas = () => [conta(/^upload_invoice_doc/), conta(/^ship_order/)];
-const rodar = async (o) => { zerar(o); logs.length = 0; return engine.processarPedido(loja, 'SN1'); };
+/* cada caso é um ciclo de OUTRA hora: a nota que subiu há pouco não sobe de novo (28/12, A275 — test/lojas-independentes.test.js) */
+const passouUmaHora = () => { const f = path.join(dir, 'amb', 'nf-enviadas-shopee.json'); if (!fs.existsSync(f)) return; const j = JSON.parse(fs.readFileSync(f, 'utf8')); for (const k of Object.keys(j)) j[k].em -= 3600000; fs.writeFileSync(f, JSON.stringify(j)); };
+const rodar = async (o) => { zerar(o); logs.length = 0; passouUmaHora(); return engine.processarPedido(loja, 'SN1'); };
 const semProva = () => { try { fs.unlinkSync(path.join(dir, 'amb', 'nf-enviadas-shopee.json')); } catch (e) { /* não havia */ } };
 const JA = { error: 'order.invoice_error', message: 'The invoice has already been uploaded' };
 
