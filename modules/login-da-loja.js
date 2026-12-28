@@ -56,19 +56,21 @@ function gravou(arquivo) { _soNaMemoria.delete(arquivo); resolver(arquivo, 'nao_
 function renovar(o, recusado) {
   const ja = _andando.get(o.arquivo);
   if (ja) return ja;
+  /* o dono autorizou no meio? Não conseguir reler o disco não pode jogar fora o par que acabou de chegar (o anterior já está gasto) */
+  const autorizado = (antes) => { let t; try { t = o.ler(); } catch (e) { return null; } return t.refresh_token !== antes.refresh_token && t.access_token ? t : null; };
   const vez = (async () => {
     const antes = o.ler();
     if (recusado && antes.access_token && antes.access_token !== recusado && Date.now() < antes.expires_at) return antes;
     let r;
     try { r = await o.pedir(antes); }
     catch (e) {
-      const agora = o.ler();
-      if (agora.refresh_token !== antes.refresh_token && agora.access_token) return agora;   // (autorizada no meio)
+      const agora = autorizado(antes);
+      if (agora) return agora;
       alertar(o, 'renovacao', 'o login do ' + o.qual + ' não renovou: ' + String((e && e.message) || e).slice(0, 240));
       throw e;
     }
-    const agora = o.ler();
-    if (agora.refresh_token !== antes.refresh_token && agora.access_token) return agora;
+    const agora = autorizado(antes);
+    if (agora) return agora;
     const novo = Object.assign({}, antes, r.tokens);
     for (const k of ['access_token', 'refresh_token']) segredos.registrar(novo[k], 'login do ' + o.qual);   // (a rede da saída relê o disco a cada minuto; este já vale)
     try { o.gravar(novo); }

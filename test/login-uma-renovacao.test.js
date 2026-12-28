@@ -104,6 +104,17 @@ const calado = console.log; if (!process.env.FALAR) { console.log = () => {}; co
     r = await S.getValidShopeeToken(amb);
     assert.deepStrictEqual([r.access_token, disco(amb, 'shopee').refresh_token], ['DO-DONO', 'R-DO-DONO'], 'vale a autorização, que é mais nova (a renovação ' + (recusa ? 'falhou' : 'voltou') + ')');
   }
+  /* (Codex #61) a releitura do disco falha uma vez, logo depois de o login novo chegar: ele não pode ser jogado fora (o anterior já foi gasto) */
+  { const le = fs.readFileSync;
+    for (const [q, conta, pegar] of [['shopee', 'sh9', async () => (await S.getValidShopeeToken(amb)).access_token], ['bling', 'bl', () => T.getValidBlingToken(amb)]]) for (const recusa of [false, true]) {
+      por(amb, conta, q); let falhas = 1;
+      if (recusa) resposta = { j: [400, { error: 'error_auth', message: 'recusou-x' }] };
+      noMeio = async () => { fs.readFileSync = (f, ...a) => { if (String(f) === String(amb[q].tokenFile) && falhas-- > 0) throw new Error('EIO: i/o error'); return le(f, ...a); }; };
+      try {
+        if (recusa) { await assert.rejects(pegar(), /error_auth|recusou-x/, 'o motivo que sobe é o da renovação'); assert.ok(L.alertas('amb').some((a) => a.tipo === 'renovacao' && /recusou-x|error_auth/.test(a.texto))); }
+        else assert.deepStrictEqual([await pegar(), JSON.parse(le(amb[q].tokenFile, 'utf8')).refresh_token], [acesso[conta], vale[conta]], q + ': o par novo vale e foi gravado');
+      } finally { fs.readFileSync = le; }
+      assert.ok(falhas < 1, 'a releitura falhou mesmo'); } }
   assert.throws(() => L.conferirResposta({ access_token: 'A', expire_in: 10 }, { prazo: 'expire_in', antigo: null }), /sem o login de renovação/, 'na 1ª autorização o par é obrigatório');
   calado('=== TODOS OS CASOS PASSARAM (uma renovação por conta)');
   process.exit(0);

@@ -27,7 +27,7 @@ require.cache[MOD('shopee-api.js')] = { id: 'sh', filename: MOD('shopee-api.js')
   logisticaDosPedidos: async () => new Map(), ehPedidoFull: async (l, sn) => (M.status[sn] === 'full' ? { full: true, motivo: 'x' } : { full: false }),
   notaDoPedido: async (l, sn) => (M.status[sn] === 'outra_nota' ? { access_key: '9'.repeat(44), number: '9', series_number: '1' } : null),
   uploadInvoice: async (l, sn) => { if (M.status[sn] === 'outra_nota') throw Object.assign(new Error('x'), { recusa: { error: 'order.invoice_error', message: 'The invoice has already been uploaded' } }); if (M.status[sn] === 'quebra') throw new Error('instável'); },
-  checarProntidaoEnvio: async (l, sn) => (M.status[sn] === 'volumes' ? { multiVolume: true, volumes: 2, organizados: 0 } : { pronto: true }), shipOrder: async (l, sn) => { M.ship.push(l.key + ':' + sn); M.ordem.push(sn); } } };
+  checarProntidaoEnvio: async (l, sn) => (/^CANCEL|^IN_CANCEL/.test(M.status[sn]) ? { impedido: true, status: M.status[sn] } : M.status[sn] === 'volumes' ? { multiVolume: true, volumes: 2, organizados: 0 } : { pronto: true }), shipOrder: async (l, sn) => { M.ship.push(l.key + ':' + sn); M.ordem.push(sn); } } };
 const CH = '1'.repeat(44);
 require.cache[MOD('bling-api.js')] = { id: 'bl', filename: MOD('bling-api.js'), loaded: true, exports: { criarBuscaPorJanela: () => async () => null, buscarPedidoPorNumeroLoja: async (l, sn) => (M.status[sn] === 'sem_pedido' ? null : { id: 1 }), buscarNfPorPedido: async () => 2, baixarXmlAutorizado: async () => ({ xmlConteudo: '<x/>', chave: CH, numero: '1', serie: '1' }) } };
 const esperaReal = global.setTimeout; global.setTimeout = (fn, ms, ...a) => esperaReal(fn, ms >= 100 ? 0 : ms, ...a);
@@ -85,6 +85,11 @@ const avisos = (o) => E.resumo(amb, o).alertas.map((a) => a.tipo);
   const seg = { nf: { amb: ['P1'] }, status: jeitos, lote: 1, situacao: { V1: 'aberto', V2: 'nao_sei', V3: 'aberto' } };
   recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V2'); recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V3'); recua(1000); await ciclo(seg); assert.strictEqual(M.fila[0], 'V1', 'e volta pro primeiro');
   assert.strictEqual(E.resumo(amb).pendentes.total, 4, 'quem não foi perguntado continua'); await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.strictEqual(E.resumo(amb).pendentes.total, 1);
+  /* (Codex #61) "em cancelamento" não acabou: pode ser negado. Cancelado, sim */
+  await ciclo({ nf: { amb: ['P1', 'X1', 'X2'] }, status: Object.assign({ X1: 'IN_CANCEL', X2: 'CANCELLED' }, jeitos) }); assert.deepStrictEqual(E.resumo(amb).pendentes.lista.map((p) => p.order_sn).sort(), ['P1', 'X1']);
+  { const f = path.join(dir, 'amb', 'estado-ciclo.json'), j = JSON.parse(fs.readFileSync(f, 'utf8')); j.pendentes.X1.desde = new Date(Date.now() - 49 * H).toISOString(); fs.writeFileSync(f, JSON.stringify(j)); }
+  assert.ok(E.resumo(amb).alertas.some((a) => a.tipo === 'parado' && a.pedidos[0] === 'X1' && /o cancelamento foi pedido e ainda não teve resposta/.test(a.texto)), JSON.stringify(E.resumo(amb).alertas));
+  await ciclo({ nf: { amb: ['P1'] }, status: jeitos }); assert.strictEqual(E.resumo(amb).pendentes.total, 1);
   /* mudou de motivo: a conta do aviso recomeça, a idade não */
   await ciclo({ nf: { amb: ['P1'] }, status: { P1: 'volumes' } }); s = E.resumo(amb); assert.deepStrictEqual([s.alertas, s.pendentes.mais_antigo.horas > 48, s.pendentes.mais_antigo.status], [[], true, 'multi_volume_conferir']);
   /* o tempo do ciclo não dá pra todos */

@@ -13,7 +13,9 @@ const { DATA_DIR } = require('./lojas');
 const { gravarInteiro } = require('./gravar-inteiro');
 const login = require('./login-da-loja');
 
-const RESOLVIDO = new Set(['sucesso', 'full_shopee_ignorado', 'ja_sincronizado_recente', 'impedido_cancelamento']);
+const RESOLVIDO = new Set(['sucesso', 'full_shopee_ignorado', 'ja_sincronizado_recente']);
+/* cancelado acabou; "em cancelamento" não — o pedido de cancelar pode ser negado, e aí ele volta a esperar o envio (Codex #61) */
+const resolvido = (d) => RESOLVIDO.has(d.status) || (d.status === 'impedido_cancelamento' && d.order_status === 'CANCELLED');
 /* o motor não anda sozinho: alguém tem que olhar */
 const ESPERA_PESSOA = {
   nf_divergente_na_shopee: 'a nota que está na Shopee não é a desta venda',
@@ -39,7 +41,7 @@ function anotar(lojaKey, r) {
   const pend = Object.assign({}, antes.pendentes), naLista = new Set(r.na_lista || []);
   for (const d of r.detalhes || []) {
     if (!d || !d.order_sn) continue;
-    if (RESOLVIDO.has(d.status)) { delete pend[d.order_sn]; continue; }
+    if (resolvido(d)) { delete pend[d.order_sn]; continue; }
     const p = pend[d.order_sn] || { desde: agora };
     pend[d.order_sn] = { desde: p.desde, status: d.status, desde_status: p.status === d.status ? p.desde_status : agora, detalhe: String(d.detalhe || d.erro || '').slice(0, 240) || undefined, visto_em: agora };
   }
@@ -91,6 +93,6 @@ function resumo(loja, { agora = Date.now(), noArDesde = 0 } = {}) {
     alertas,
   };
 }
-const MOTIVO = { sem_nf_bling: 'sem nota no Bling', pedido_bling_nao_encontrado: 'não achei o pedido no Bling', aguardando_prontidao: 'a Shopee ainda não liberou o envio', envio_incerto: 'o envio ficou sem confirmação', adiado: 'ainda não chegou a vez dele' };
+const MOTIVO = { sem_nf_bling: 'sem nota no Bling', pedido_bling_nao_encontrado: 'não achei o pedido no Bling', aguardando_prontidao: 'a Shopee ainda não liberou o envio', envio_incerto: 'o envio ficou sem confirmação', impedido_cancelamento: 'o cancelamento foi pedido e ainda não teve resposta', adiado: 'ainda não chegou a vez dele' };
 
 module.exports = { anotar, resumo, ler, ESPERA_PESSOA, LIMITES };
