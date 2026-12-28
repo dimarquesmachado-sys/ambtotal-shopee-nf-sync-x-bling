@@ -208,40 +208,55 @@ async function buscarPedidoPorNumeroLoja(loja, orderSn, opts = {}) {
    no Bling (o checkout mostra). Sem o pedido do Bling o cron nunca sobe a NF nem organiza o envio.
    Esta busca vale por UM ciclo: pagina a janela de datas so ate achar, e cada pagina lida serve a todos os pedidos
    do ciclo (nao repagina por pedido). Casamento EXATO do numeroLoja, como acima. Erro do Bling SOBE (o ciclo registra
-   'erro' no pedido) e a pagina que falhou e relida no proximo pedido — nunca vira "nao encontrado" calado. */
-function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15 } = {}) {
+   'erro' no pedido) e a pagina que falhou e relida no proximo pedido — nunca vira "nao encontrado" calado.
+
+   28/12/2026 (Codex A261 — "Busca do Bling interrompida no teto vira pedido inexistente"): com mais de 1.500 pedidos na janela, a busca
+   parava na 15a pagina, dizia "nao existe" e no ciclo seguinte recomecava do alto: o que estava na 16a nunca era achado. Agora parar no teto e
+   `busca_incompleta` (com a pagina onde parou), e quem ficou assim recomeca DALI no proximo ciclo (`de`) — a ultima pagina e relida, porque os
+   pedidos novos empurram os outros pra baixo. O teto de paginas por ciclo e o mesmo; quando alguem esta continuando, os que comecam do alto
+   ficam com metade dele. So a lista lida ate o fim diz "nao esta no Bling". */
+function criarBuscaPorJanela(loja, { dataInicial, dataFinal, maxPaginas = 15, continuando = false } = {}) {
   const POR_PAGINA = 100;
   const porNumero = new Map();   /* 17/12 (A258): numeroLoja → TODOS os pedidos da janela com ele (nao so o primeiro) */
   const vistoNaPagina = new Map();
-  let lidas = 0;
-  let acabou = false;
-  return async function acharNaJanela(orderSn) {
-    const alvo = String(orderSn).trim();
-    /* achou na ultima pagina lida: le mais UMA — a copia duplicada costuma cair logo ao lado (a lista e por data) */
-    while ((!porNumero.has(alvo) || vistoNaPagina.get(alvo) === lidas) && !acabou) {
-      const pagina = lidas + 1;
-      if (pagina > 1) await new Promise(r => setTimeout(r, 400));   // respiro do rate limit do Bling
-      const url = `${BLING_BASE}/pedidos/vendas?dataInicial=${dataInicial}&dataFinal=${dataFinal}&limite=${POR_PAGINA}&pagina=${pagina}`;
-      const response = await blingFetch(loja, url);
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal} erro: ${JSON.stringify(data)}`);
+  const lidas = new Set();
+  let ultima = null;             // a ultima pagina da lista, quando ja se chegou nela
+  const gasto = { alto: 0, continua: 0 }, teto = { alto: continuando ? Math.ceil(maxPaginas / 2) : maxPaginas, continua: Math.floor(maxPaginas / 2) };
+  const ler = async (pagina) => {
+    if (lidas.size) await new Promise(r => setTimeout(r, 400));   // respiro do rate limit do Bling
+    const url = `${BLING_BASE}/pedidos/vendas?dataInicial=${dataInicial}&dataFinal=${dataFinal}&limite=${POR_PAGINA}&pagina=${pagina}`;
+    const response = await blingFetch(loja, url);
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal} erro: ${JSON.stringify(data)}`);
+    }
+    if (!data || !Array.isArray(data.data)) {
+      throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal}: resposta sem lista (pagina ${pagina})`);
+    }
+    lidas.add(pagina);
+    for (const p of data.data) {
+      const k = String((p && p.numeroLoja) || '').trim();
+      if (!k) continue;
+      if (!porNumero.has(k)) { porNumero.set(k, []); vistoNaPagina.set(k, pagina); }
+      porNumero.get(k).push(p);
+    }
+    if (data.data.length < POR_PAGINA && (ultima === null || pagina < ultima)) ultima = pagina;   // acabou a lista
+  };
+  return async function acharNaJanela(orderSn, { de = 1 } = {}) {
+    const alvo = String(orderSn).trim(), via = de > 1 ? 'continua' : 'alto';
+    for (let pagina = Math.max(1, de); ;) {
+      /* achou: le mais UMA — a copia duplicada costuma cair logo ao lado (a lista e por data) */
+      if (porNumero.has(alvo)) { pagina = vistoNaPagina.get(alvo) + 1; if (lidas.has(pagina)) break; }
+      else if (lidas.has(pagina)) { pagina++; continue; }
+      if (ultima !== null && pagina > ultima) break;
+      if (gasto[via] >= teto[via]) {
+        if (porNumero.has(alvo)) break;
+        const err = new Error(`a lista do Bling de ${dataInicial} a ${dataFinal} e grande: li ate a pagina ${pagina - 1} sem achar o pedido, continuo dali no proximo ciclo`);
+        err.codigo = 'busca_incompleta'; err.continua_de = Math.max(1, pagina - 1);
+        throw err;
       }
-      if (!data || !Array.isArray(data.data)) {
-        throw new Error(`[${loja.key}] Bling pedidos da janela ${dataInicial}..${dataFinal}: resposta sem lista (pagina ${pagina})`);
-      }
-      lidas = pagina;
-      for (const p of data.data) {
-        const k = String((p && p.numeroLoja) || '').trim();
-        if (!k) continue;
-        if (!porNumero.has(k)) { porNumero.set(k, []); vistoNaPagina.set(k, pagina); }
-        porNumero.get(k).push(p);
-      }
-      if (data.data.length < POR_PAGINA) acabou = true;   // acabou a lista
-      else if (lidas >= maxPaginas) {
-        acabou = true;
-        console.log(`[bling-api][${loja.key}] janela ${dataInicial}..${dataFinal}: parou no teto de ${maxPaginas} paginas sem ler a lista inteira`);
-      }
+      gasto[via]++;
+      await ler(pagina);
     }
     return porNumero.has(alvo) ? escolherPedido(loja, alvo, porNumero.get(alvo)) : null;
   };

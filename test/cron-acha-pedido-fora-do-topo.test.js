@@ -5,6 +5,9 @@
 // Bling). Sem o pedido do Bling o cron nunca sobe a NF nem organiza o envio ("Enviar NF-e" / "Organizar Envio" parados).
 // Roda o cicloLoja DE PRODUCAO (sync-engine + bling-api) com Bling falso (node-fetch trocado) e Shopee/log falsos.
 const path = require('path');
+/* (28/12, A262) o pedido com mais de 8 dias tem a janela dele: o relogio do teste fica em 10/12, que e a data dos numeros daqui */
+const _D = Date, _DIF = _D.parse('2026-12-11T01:00:00Z') - _D.now();
+global.Date = class extends _D { constructor(...a) { if (a.length) super(...a); else super(_D.now() + _DIF); } static now() { return _D.now() + _DIF; } };
 let falhas = 0;
 const ok = (c, o) => { if (!c) falhas++; console.log((c ? 'ok  ' : 'FALHA ') + o); };
 // as esperas de producao (2 s entre pedidos, respiro do Bling) nao mudam o resultado: encurtadas pra bateria nao arrastar
@@ -42,9 +45,10 @@ falso(MOD('shopee-api.js'), {
 });
 const logs = [];
 falso(MOD('supabase-log.js'), { jaSincronizado: async () => false, logSync: async (x) => { logs.push(x); } });
-falso(MOD('lojas.js'), { lojasConfiguradas: () => [], getConfigLoja: () => ({ key: 'amb' }) });
+const DIR = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'cron-topo-')); process.on('exit', () => { try { require('fs').rmSync(DIR, { recursive: true, force: true }); } catch (e) { /* segue */ } });
+falso(MOD('lojas.js'), { DATA_DIR: DIR, lojasConfiguradas: () => [], getConfigLoja: () => ({ key: 'amb' }) });
 
-const engine = require(MOD('sync-engine.js'));
+const engine = require(MOD('sync-engine.js')), estado = require(MOD('estado-do-ciclo.js'));
 const bling = require(MOD('bling-api.js'));
 const loja = { key: 'amb' };
 const cheia = (base) => Array.from({ length: 100 }, (_, i) => outro(base + i));
@@ -117,9 +121,36 @@ const statusDe = (r, sn) => (r.detalhes.find((d) => d.order_sn === sn) || {}).st
     bl.paginas = [cheia(0), cheia(100), cheia(200), [{ id: 1, numeroLoja: '261210LONGE01' }]];
     bl.chamadas.length = 0;
     const achar = bling.criarBuscaPorJanela(loja, { dataInicial: '2026-12-01', dataFinal: '2026-12-12', maxPaginas: 2 });
-    const a = await achar('261210LONGE01');
-    const b = await achar('261210OUTRO02');
-    ok(a === null && b === null && janelas().length === 2, '  para no teto de paginas e nao recomeca no pedido seguinte (' + janelas().length + ')');
+    const cod = async (sn, o) => { try { const p = await achar(sn, o); return p && p.id; } catch (e) { return [e.codigo, e.continua_de]; } };
+    const a = await cod('261210LONGE01'), b = await cod('261210OUTRO02');
+    /* 28/12 (Codex A261): parou no teto = "ainda nao cheguei nele", com a pagina — e nao "nao existe" */
+    ok(String(a) === 'busca_incompleta,2' && String(b) === 'busca_incompleta,2' && janelas().length === 2, '⚠️ A261: para no teto de paginas (sem recomecar no pedido seguinte) e diz de onde continuar (' + a + ' / ' + b + ', ' + janelas().length + ')');
+  }
+
+  // ── ⚠️ 28/12 (Codex A261): o ciclo seguinte continua de onde parou ─────────────────────────────────────
+  {
+    const alvo = '261210LONGE01', novo = '261211NOVO0001', nunca = '261210NUNCA001';
+    bl.paginas = Array.from({ length: 20 }, (_, i) => cheia(i * 100)); bl.paginas[16][50] = { id: 1501, numeroLoja: alvo }; bl.paginas[1][3] = { id: 1600, numeroLoja: novo }; bl.paginas.push([]);
+    const paginasLidas = () => janelas().map((c) => Number(/pagina=(\d+)/.exec(c)[1]));
+    const rodar = async (sns) => { shp.pendentes = sns; bl.chamadas.length = 0; const r = await engine.cicloLoja(loja); estado.anotar(loja.key, r); return r; };
+    let r = await rodar([alvo]);
+    ok(statusDe(r, alvo) === 'busca_bling_incompleta' && Math.max(...paginasLidas()) === 15, '⚠️ A261: 1o ciclo para na 15a pagina e diz que nao chegou nele (' + statusDe(r, alvo) + ')');
+    ok(estado.ler(loja.key).pendentes[alvo].continua_de === 15, '  a pagina fica guardada em disco');
+    r = await rodar([alvo, novo]);
+    ok(statusDe(r, alvo) === 'sem_nf_bling' && (r.detalhes.find((d) => d.order_sn === alvo) || {}).pedido_bling_id === 1501, '⚠️ A261: 2o ciclo continua dali e acha o da 17a pagina');
+    ok(statusDe(r, novo) === 'sem_nf_bling' && String(paginasLidas()) === '1,2,3,15,16,17,18', '  relendo so a ultima, e o pedido novo procura do alto (' + paginasLidas() + ')');
+    ok(estado.ler(loja.key).pendentes[alvo].continua_de === undefined, '  achado: a marca sai');
+    /* o que nao existe: chega no fim em alguns ciclos, e ai sim "nao encontrado" */
+    const vistas = []; for (let i = 0; i < 5; i++) { r = await rodar([nunca]); vistas.push(statusDe(r, nunca)); ok(paginasLidas().length <= 15, '  o teto por ciclo e o mesmo (' + paginasLidas().length + ')'); if (vistas[i] === 'pedido_bling_nao_encontrado') break; }
+    ok(String(vistas) === 'busca_bling_incompleta,pedido_bling_nao_encontrado', '⚠️ so com a lista lida ate o fim diz que nao esta no Bling (' + vistas + ')');
+    r = await rodar([nunca]); ok(paginasLidas()[0] === 1, '  e depois recomeca do alto');
+    /* quem continuou ja sabe onde a lista acaba: o do alto ainda le o meio */
+    { bl.paginas = [cheia(0), cheia(100), [{ id: 77, numeroLoja: '261210MEIO001' }].concat(cheia(200).slice(1)), cheia(300), []];
+      const achar = bling.criarBuscaPorJanela(loja, { dataInicial: '2026-12-01', dataFinal: '2026-12-12', continuando: true });
+      ok((await achar(nunca, { de: 4 })) === null && ((await achar('261210MEIO001')) || {}).id === 77, '  saber o fim da lista nao dispensa ler o meio');
+      bl.paginas = Array.from({ length: 20 }, (_, i) => cheia(i * 100)); bl.paginas.push([]); }
+    /* alguem continuando: quem comeca do alto fica com metade do teto */
+    r = await rodar([nunca, '261210NUNCA002']); const l = paginasLidas(); ok(l.length <= 15 && l.includes(1) && l.includes(15), '  os dois andam no mesmo teto (' + l + ')');
   }
 
   // ── a rota manual (sem a busca do ciclo) nao muda ───────────────────────────────────────────────────────

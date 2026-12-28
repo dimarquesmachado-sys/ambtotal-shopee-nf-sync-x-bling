@@ -55,6 +55,8 @@ async function prepararNota(loja, orderSn, opts = {}) {
        o pedido que esperava a NF ficava "nao encontrado" pra sempre. */
     if (!pedidoBling && typeof opts.acharNaJanela === 'function') pedidoBling = await opts.acharNaJanela(orderSn);
   } catch (e) {
+    /* 28/12 (Codex A261): parou no teto de paginas — nao e "nao esta no Bling"; o proximo ciclo continua dali */
+    if (e && e.codigo === 'busca_incompleta') return { order_sn: orderSn, loja: loja.key, status: 'busca_bling_incompleta', detalhe: String(e.message).slice(0, 300), continua_de: e.continua_de };
     /* 17/12 (Codex A258): dois pedidos no Bling com este numeroLoja e nenhum criterio separa — nada segue pro envio */
     if (e && e.codigo === 'pedido_bling_ambiguo') {
       return { order_sn: orderSn, loja: loja.key, status: 'pedido_bling_ambiguo', detalhe: String(e.message).slice(0, 300), candidatos: e.candidatos };
@@ -206,24 +208,47 @@ async function qualNotaEstaLa(loja, orderSn, nf) {
 
 // 10/12 — janela de datas da busca do ciclo no Bling. O order_sn da Shopee comeca com AAMMDD do dia da compra (no fuso
 // da Shopee, ate 1 dia A FRENTE do Brasil: 261211JBBKANRE apareceu as 16:40 de 10/12 em SP). Vai do pedido mais antigo
-// - 2 dias ate amanha. As listas da Shopee cobrem 7 dias, entao data mais velha que 8 dias e lixo: fica em 8. Sem
-// nenhuma data legivel, os mesmos 8 dias.
-const DIA_MS = 864e5;
+// - 2 dias ate amanha, no maximo 8 dias pra tras: um pedido velho nao alarga a janela de todos. Sem nenhuma data legivel,
+// os mesmos 8 dias. 28/12 (Codex A262): o pedido velho tem a janela DELE (janelaDoAntigo), em volta do dia da compra.
+const DIA_MS = 864e5, DIAS_JANELA = 8;
+const isoDia = (t) => new Date(t).toISOString().slice(0, 10);
+const oHoje = (agora) => Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth(), agora.getUTCDate());
+/* o dia da compra no numero do pedido (ms), ou null */
+function diaDaCompra(sn, agora = new Date()) {
+  const m = /^(\d{2})(\d{2})(\d{2})/.exec(String(sn || '').trim());
+  if (!m) return null;
+  const mes = Number(m[2]), dia = Number(m[3]);
+  if (mes < 1 || mes > 12 || dia < 1 || dia > 31) return null;
+  const t = Date.UTC(2000 + Number(m[1]), mes - 1, dia);
+  return t > oHoje(agora) + DIA_MS ? null : t;   // data no futuro nao e data de compra
+}
 function janelaDosPedidos(orderSns, agora = new Date()) {
-  const hoje = Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth(), agora.getUTCDate());
-  let menor = null;
-  for (const sn of orderSns || []) {
-    const m = /^(\d{2})(\d{2})(\d{2})/.exec(String(sn || '').trim());
-    if (!m) continue;
-    const mes = Number(m[2]), dia = Number(m[3]);
-    if (mes < 1 || mes > 12 || dia < 1 || dia > 31) continue;
-    const t = Date.UTC(2000 + Number(m[1]), mes - 1, dia);
-    if (t > hoje + DIA_MS) continue;   // data no futuro nao e data de compra
-    if (menor === null || t < menor) menor = t;
-  }
-  if (menor === null || menor < hoje - 8 * DIA_MS) menor = hoje - 8 * DIA_MS;
-  const iso = (t) => new Date(t).toISOString().slice(0, 10);
-  return { dataInicial: iso(menor - 2 * DIA_MS), dataFinal: iso(hoje + DIA_MS) };
+  const hoje = oHoje(agora), dias = (orderSns || []).map((sn) => diaDaCompra(sn, agora)).filter((t) => t !== null);
+  const menor = dias.length ? Math.max(Math.min(...dias), hoje - DIAS_JANELA * DIA_MS) : hoje - DIAS_JANELA * DIA_MS;
+  return { dataInicial: isoDia(menor - 2 * DIA_MS), dataFinal: isoDia(hoje + DIA_MS) };
+}
+/* a janela do pedido mais velho que isso: de 2 dias antes da compra ate 8 depois (o Bling pode ter importado atrasado). null = cabe na geral */
+const VELHO_DEMAIS = 90 * DIA_MS;
+function janelaDoAntigo(sn, agora = new Date()) {
+  const t = diaDaCompra(sn, agora), hoje = oHoje(agora);
+  if (t === null || t >= hoje - DIAS_JANELA * DIA_MS || t < hoje - VELHO_DEMAIS) return null;
+  return { dataInicial: isoDia(t - 2 * DIA_MS), dataFinal: isoDia(Math.min(t + 8 * DIA_MS, hoje + DIA_MS)) };
+}
+
+/* 28/12/2026 (Codex A262 — "Pedido antigo que se torna pronto sai da recuperação automática"): de quantos dias pedir as listas. Sao 7; depois de uma parada,
+   o tamanho dela mais 7 (o pedido que ficou pronto no meio e nao mudou desde entao), ate 45. Sem saber de ciclo nenhum (loja nova, ou o
+   1o ciclo com este registro), 15. */
+function diasDasListas(est, agora = Date.now()) {
+  const ult = Date.parse((est && est.ultimo_completo) || '');
+  if (!(ult > 0)) return 15;
+  const parada = (agora - ult) / DIA_MS;
+  return parada <= 1 ? 7 : Math.min(45, Math.ceil(parada) + 7);
+}
+/* os que o motor acompanha, a Shopee disse que seguem abertos e as listas nao trazem mais: voltam pra fila, poucos por ciclo e de hora em hora */
+const ANTIGOS_POR_CICLO = 10, ANTIGO_DE_NOVO_MS = 55 * 60000;
+function antigosPraTentar(pendentes, temNaLista, agora = Date.now()) {
+  return Object.entries(pendentes || {}).filter(([sn, p]) => p && p.aberto && !temNaLista(sn) && agora - (Date.parse(p.visto_em) || 0) >= ANTIGO_DE_NOVO_MS)
+    .sort((a, b) => String(a[1].visto_em).localeCompare(String(b[1].visto_em))).slice(0, ANTIGOS_POR_CICLO).map(([sn]) => sn);
 }
 
 /* quem espera ha mais tempo vai na frente (A275): sem isto, com o tempo do ciclo acabando antes da lista, o fim dela nunca chegava */
@@ -281,13 +306,18 @@ async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS }
       return l;
     } catch (e) { falhou(qual, nome, String(e.message || e)); return []; }
   };
-  const pendentesNf = await listar('aguardando_nf', 'INVOICE_PENDING', () => shopee.listarPedidosPendentesNf(loja, 7));
-  const readyToShip = await listar('prontos', 'READY_TO_SHIP', () => shopee.listarPedidosReadyToShip(loja, 7));
+  /* (28/12, A262) pela data da ATUALIZACAO (shopee-api.js): a compra de 8 dias que ficou pronta hoje vem; e, depois de uma parada, mais dias */
+  const est = estado.ler(loja.key), dias = diasDasListas(est);
+  if (dias !== 7) console.log(`[sync-engine][${loja.key}] listas de ${dias} dias (ultimo ciclo completo: ${est.ultimo_completo || 'nenhum'})`);
+  const pendentesNf = await listar('aguardando_nf', 'INVOICE_PENDING', () => shopee.listarPedidosPendentesNf(loja, dias));
+  const readyToShip = await listar('prontos', 'READY_TO_SHIP', () => shopee.listarPedidosReadyToShip(loja, dias));
 
   // Junta as duas listas sem duplicar order_sn
   const mapa = new Map();
   for (const p of pendentesNf) mapa.set(p.order_sn, p);
   for (const p of readyToShip) if (!mapa.has(p.order_sn)) mapa.set(p.order_sn, p);
+  const antigos = antigosPraTentar(est.pendentes, (sn) => mapa.has(sn));
+  for (const sn of antigos) mapa.set(sn, { order_sn: sn });
   const listaPedidos = porEspera(loja.key, Array.from(mapa.values()));
   Object.defineProperty(resultado, 'na_lista', { value: listaPedidos.map(p => p.order_sn), enumerable: false });   // (pro estado; fora da resposta)
 
@@ -297,14 +327,21 @@ async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS }
   }
 
   resultado.detectados = listaPedidos.length;
-  console.log(`[sync-engine][${loja.key}] Detectados ${listaPedidos.length} (INVOICE_PENDING=${pendentesNf.length}, READY_TO_SHIP=${readyToShip.length})`);
+  console.log(`[sync-engine][${loja.key}] Detectados ${listaPedidos.length} (INVOICE_PENDING=${pendentesNf.length}, READY_TO_SHIP=${readyToShip.length}${antigos.length ? ', antigos=' + antigos.length : ''})`);
 
   if (dryRun) {
     resultado.detalhes = listaPedidos.map(p => ({ order_sn: p.order_sn, status: 'dry_run' }));
     return resultado;
   }
 
-  const acharNaJanela = bling.criarBuscaPorJanela(loja, janelaDosPedidos(listaPedidos.map(p => p.order_sn)));
+  /* a busca da janela geral, e a do pedido velho (uma por janela); quem parou no teto continua de onde parou (A261) */
+  const deOnde = (sn) => Number(((est.pendentes || {})[sn] || {}).continua_de) || 1, buscas = new Map();
+  const geral = janelaDosPedidos(listaPedidos.map(p => p.order_sn).filter(sn => !janelaDoAntigo(sn)));
+  const acharNaJanela = (sn) => {
+    const j = janelaDoAntigo(sn) || geral, k = j.dataInicial + '|' + j.dataFinal;
+    if (!buscas.has(k)) buscas.set(k, bling.criarBuscaPorJanela(loja, Object.assign({ continuando: listaPedidos.some(p => deOnde(p.order_sn) > 1) }, j)));
+    return buscas.get(k)(sn, { de: deOnde(sn) });
+  };
 
   /* 28/12 (Codex A256): quem envia cada pedido, em lote, antes de mexer em qualquer um */
   const logistica = typeof shopee.logisticaDosPedidos === 'function' ? await shopee.logisticaDosPedidos(loja, listaPedidos.map(p => p.order_sn)) : null;
@@ -421,4 +458,4 @@ async function sincronizarPedido(lojaKey, orderSn, opts = {}) {
   return r;
 }
 
-module.exports = { cicloLoja, cicloTodasLojas, sincronizarPedido, processarPedido, janelaDosPedidos };
+module.exports = { cicloLoja, cicloTodasLojas, sincronizarPedido, processarPedido, janelaDosPedidos, janelaDoAntigo, diasDasListas, antigosPraTentar };
