@@ -23,7 +23,7 @@ function mundo(op) {
       if (op.ler === 'ESTOURA') throw new Error('token abc123');
       if (op.ler === 'ERRO') return { ok: false, data: { error: 'error_auth', message: 'invalid access_token' } };
       const sn = /order_sn_list=([A-Z0-9]+)/.exec(q)[1];
-      return { ok: true, data: { response: { order_list: op.sumiu ? [] : [Object.assign({ order_sn: sn }, op.nota === undefined ? {} : { note: op.nota })] } } };
+      return { ok: true, data: { response: { order_list: op.sumiu ? [] : [Object.assign({ order_sn: sn }, op.campos ? op.campos(idas.length) : { note: op.nota === undefined ? '' : op.nota, note_update_time: 0 })] } } };
     }
     if (caminho === '/api/v2/order/set_note') {
       if (op.gravar === 'ESTOURA') throw new Error('rede');
@@ -50,6 +50,14 @@ const SN = '2611285RTV4QKB', TXT = 'OK - NF 131189 cancelada - via Checkout Offl
   ok(!r.o.ok && r.o.etapa === 'nota_cheia' && m.idas.length === 1, '  observacao cheia: nao grava (nao corta a do vendedor)');
   for (const ler of ['ERRO', 'ESTOURA']) { m = mundo({ ler }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(!r.o.ok && m.idas.length === 1 && !/abc123/.test(JSON.stringify(r.o)), '⚠️ sem conseguir LER (' + ler + '): nao escreve, e o erro nao vaza'); }
   m = mundo({ sumiu: true }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(!r.o.ok && r.o.etapa === 'pedido' && m.idas.length === 1, '  pedido que a Shopee nao devolve: nao escreve');
+  /* 28/12/2026 (Codex A263): o campo que nao veio nao e "vazia" */
+  m = mundo({ campos: () => ({}) }); r = await m.chamar(true, { sn: SN, nota: TXT });
+  ok(!r.o.ok && r.o.etapa === 'leitura' && m.idas.length === 2 && m.idas.every((x) => x[0] === 'GET'), '⚠️ A263: a Shopee nao mandou a observacao (nem na 2a leitura): NAO escreve');
+  m = mundo({ campos: (n) => (n === 1 ? {} : { note: 'do vendedor' }) }); r = await m.chamar(true, { sn: SN, nota: TXT });
+  ok(r.o.ok && m.idas.length === 3 && m.idas[2][2].note === 'do vendedor | ' + TXT, '  veio na 2a leitura: mantem a do vendedor');
+  m = mundo({ campos: () => ({ note_update_time: 0 }) }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(r.o.ok && m.idas.length === 2, '  sem o texto, mas "nunca anotada" (hora zerada): vazia');
+  m = mundo({ campos: () => ({ note_update_time: 1796000000 }) }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(!r.o.ok && r.o.etapa === 'leitura', '  sem o texto, e ja anotada um dia: nao escreve');
+  m = mundo({ campos: () => ({ note: null }) }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(r.o.ok && r.o.anotada, '  note: null: vazia');
   for (const gravar of ['ERRO', 'ESTOURA']) { m = mundo({ gravar }); r = await m.chamar(true, { sn: SN, nota: TXT }); ok(!r.o.ok && (r.o.etapa === 'gravar' || r.o.etapa === 'erro'), '  a Shopee recusa/cai ao gravar (' + gravar + '): ok:false'); }
   ok((await mundo().chamar(false, { sn: SN, nota: TXT })).s === 401, '  sem a chave interna: 401');
   /* Codex #33: dois OKs diferentes no MESMO pedido ao mesmo tempo — os dois ficam (a fila serializa le-altera-grava) */

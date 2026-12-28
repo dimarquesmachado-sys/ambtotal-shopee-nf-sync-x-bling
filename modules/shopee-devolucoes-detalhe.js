@@ -26,7 +26,9 @@ function normalizarDaLista(d) {
     update_time: d.update_time || null,
     itens: Array.isArray(d.item) ? d.item.map((i) => ({
       nome: i.name || null,
-      sku: i.item_sku || i.variation_sku || null,
+      // 28/12/2026 (Codex A274): a VARIACAO devolvida (110 V ou 220 V, a cor), e o cadastro pai so quando ela nao vem — era o contrario
+      sku: i.variation_sku || i.item_sku || null,
+      sku_pai: i.item_sku || null,
       qtd: i.amount || null,
     })) : [],
     // 29/10 — vem na LISTA: 1 = so reembolso (nada volta), 0 = devolucao com retorno
@@ -64,7 +66,7 @@ function aplicar(item, reg) {
   if (!item.tracking_number && reg.tracking) item.tracking_number = reg.tracking;
 }
 
-// o: { buscarDetalhe(return_sn) -> detalhe | null, cache: Map, max, pausaMs, dorme, agora }
+// o: { buscarDetalhe(return_sn) -> detalhe | null, cache: Map, max, pausaMs, dorme, agora, podar }
 // devolve { chamadas, do_cache, sem_resposta, adiadas }
 // Codex #30: RODIZIO — as que precisam de consulta vao numa fila por 'ultima tentativa' (nunca tentada primeiro).
 // Antes, 40 que falhassem sempre gastavam o teto inteiro toda vez e as seguintes nunca eram consultadas.
@@ -105,8 +107,10 @@ async function hidratar(dados, o) {
     aplicar(item, reg);
   }
   // so guarda o que ainda esta na lista (o cache nao cresce sem fim)
-  const vivos = new Set(dados.map((x) => x.return_sn).filter(Boolean));
-  for (const k of [...cache.keys()]) if (!vivos.has(k)) cache.delete(k);
+  if (o.podar !== false) {   // (28/12, A270: a lista de poucos dias nao apaga o detalhe das outras)
+    const vivos = new Set(dados.map((x) => x.return_sn).filter(Boolean));
+    for (const k of [...cache.keys()]) if (!vivos.has(k)) cache.delete(k);
+  }
   return { chamadas, do_cache: doCache, sem_resposta: semResposta, adiadas };
 }
 
