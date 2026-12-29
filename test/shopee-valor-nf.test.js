@@ -22,6 +22,15 @@ assert.deepStrictEqual(s(ped('A', 110, 100, {}, { voucher_from_seller: 10, buyer
 assert.deepStrictEqual(s(ped('A', 90, 100, {}, { voucher_from_seller: 10 })), ['diferente', -1000, null], 'e cupom não descontado, a mais, nunca a menos');
 assert.deepStrictEqual(s(ped('A', 118, 100, {}, { shopee_discount: 18, voucher_from_shopee: 7, commission_fee: 14, service_fee: 4 })), ['diferente', 1800, 'desconto da Shopee até o teto da comissão']);
 assert.deepStrictEqual(s(ped('A', 93, 100, {}, { shopee_discount: 25, commission_fee: 14, service_fee: 4 })), ['diferente', -700, 'desconto da Shopee acima da comissão'], 'a nota tirou o desconto inteiro, e a Shopee só aceita até o teto');
+/* até três causas juntas, com sinal — só quando nada mais simples explica, e só se for a única */
+assert.deepStrictEqual(s(ped('A', 88, 100, {}, { buyer_transaction_fee: 7, coins: 3, payment_promotion: 2 })), ['diferente', -1200, 'juros do parcelamento + promoção do meio de pagamento + moedas Shopee']);
+assert.deepStrictEqual(s(ped('A', 105, 100, {}, { voucher_from_shopee: 8, coins: 3 })), ['diferente', 500, 'cupom da Shopee + moedas Shopee'], 'o cupom que faltou descontar e a moeda descontada');
+assert.deepStrictEqual(s(ped('A', 105, 100, {}, { voucher_from_shopee: 8, voucher_from_seller: 8, coins: 3 })), ['diferente', 500, null], 'dois jeitos de dar 5: não diz');
+assert.deepStrictEqual(s(ped('A', 110, 100, {}, { voucher_from_seller: 10, coins: 3, buyer_transaction_fee: 2, voucher_from_shopee: 15 })), ['diferente', 1000, 'cupom da loja'], 'o motivo simples vale antes da combinação');
+/* sem motivo claro: os valores que a Shopee mandou, só os conhecidos */
+const sem = conferir(ped('A', 90, 100, {}, { coins: 3, buyer_name: 7, item_breakdown: [{ item_id: 55, product_value: 60, commission_fee: 8 }, { product_value: 40 }] }));
+assert.deepStrictEqual([sem.bate_com, sem.partes], [null, [['valor dos produtos', 10000], ['comissão', 800], ['moedas Shopee', 300]]]);
+assert.strictEqual(conferir(ped('A', 88, 100, {}, { buyer_paid_shipping_fee: 12 })).partes, undefined);
 assert.deepStrictEqual(s(ped('A', 100, 0)), ['sem_esperado', null, null], 'zero é campo que ela não preencheu');
 assert.deepStrictEqual(s(ped('A', 100, null)), ['sem_esperado', null, null]);
 assert.deepStrictEqual(s(ped('A', 100, 100, { invoice_values: [{ invoice_expected_value: 100 }] })), ['igual', 0, null], 'o 1º aviso dizia lista');

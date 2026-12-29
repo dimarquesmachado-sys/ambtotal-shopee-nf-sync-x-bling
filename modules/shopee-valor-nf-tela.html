@@ -8,31 +8,36 @@
 <h1>Valor da nota × valor que a Shopee espera</h1>
 <p class="t">A partir de 06/01/2027 a Shopee confere o total da nota e pode bloquear o pedido quando a diferença for grande. Aqui só mostra: não muda nota nem pedido.</p>
 <div class="b"><select id="dias" aria-label="Período"><option value="7">7 dias</option><option value="15" selected>15 dias</option><option value="30">30 dias</option><option value="45">45 dias</option></select>
-<select id="qual" aria-label="Quais"><option value="diferente">Só as diferentes</option><option value="igual">Só as iguais</option><option value="sem_nota">Sem nota na Shopee</option><option value="sem_esperado">Sem o valor esperado</option><option value="">Todas</option></select>
+<select id="qual" aria-label="Quais"><option value="diferente">Só as diferentes</option><option value="sem_motivo">Diferentes sem motivo claro</option><option value="igual">Só as iguais</option><option value="sem_nota">Sem nota na Shopee</option><option value="sem_esperado">Sem o valor esperado</option><option value="">Todas</option></select>
 <select id="ordem" aria-label="Ordem"><option value="dif">Maior diferença</option><option value="pct">Maior diferença em %</option><option value="novo">Mais novos</option><option value="velho">Mais antigos</option></select></div>
 <div id="lojas"></div>
 <script>
 const LOJAS = /*LOJAS*/[], K = new URLSearchParams(location.search).get('k') || '', $ = (i) => document.getElementById(i), DADOS = {};
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';'), reais = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }), br = (d) => (d ? d.split('-').reverse().join('/') : 'sem data');
 const pct = (p) => (p.esperado && p.diferenca !== null ? Math.abs(p.diferenca) / p.esperado * 100 : 0);
+/* quantas notas por motivo: é por aqui que se vê se o ajuste no Bling pegou */
+function motivos(l) {
+  const m = {}; for (const p of l) if (p.situacao === 'diferente') { const k = p.bate_com || 'sem motivo claro', x = m[k] = m[k] || { n: 0, v: 0 }; x.n++; x.v += Math.abs(p.diferenca); }
+  const v = Object.entries(m).sort((a, b) => (a[0] === 'sem motivo claro') - (b[0] === 'sem motivo claro') || b[1].n - a[1].n); return v.length ? '<div class="s">Por motivo: ' + v.map(([k, x]) => esc(k) + ' <b>' + x.n + '</b> (' + reais(x.v) + ')').join(' · ') + '</div>' : '';
+}
 function resumo(j) {
   const r = j.resumo, com = r.iguais + r.diferentes, f = [];
   if (!r.pedidos && !j.parcial) return '<div class="s">Nenhuma venda nestes ' + j.dias + ' dias.</div>';
-  if (com) f.push('<div class="' + (r.diferentes ? 'ru' : 'ok') + '"><b>' + (r.diferentes ? r.diferentes + ' de ' + com + ' notas com valor diferente' : com === 1 ? 'A nota conferida está igual' : 'As ' + com + ' notas conferidas estão iguais') + '</b>' + (r.diferentes ? ' (' + r.maiores + ' a mais, ' + r.menores + ' a menos)' : '') + '</div>');
+  if (com) f.push('<div class="' + (r.diferentes ? 'ru' : 'ok') + '"><b>' + (r.diferentes ? r.diferentes + ' de ' + com + ' notas com valor diferente' : com === 1 ? 'A nota conferida está igual' : 'As ' + com + ' notas conferidas estão iguais') + '</b>' + (r.diferentes ? ' (' + r.maiores + ' a mais, ' + r.menores + ' a menos)' : '') + '</div>' + motivos(j.pedidos));
   else if (r.pedidos) f.push('<div class="av"><b>Ainda não dá pra comparar nenhuma nota.</b></div>');
   const a = []; if (r.sem_nota) a.push(r.sem_nota + ' ainda sem nota na Shopee'); if (r.sem_esperado) a.push(r.sem_esperado + ' em que a Shopee não disse o valor esperado'); if (r.full) a.push(r.full + ' do Full (a nota é da Shopee)'); if (a.length) f.push('<div class="s">' + a.join(' · ') + '</div>');
   if (j.parcial) f.push('<div class="av">Conferência incompleta: ' + (r.sem_detalhe ? r.sem_detalhe + ' pedido(s) não abriram. ' : '') + esc((j.motivos || []).join('. ')) + '</div>');
   return f.join('');
 }
 function linha(p) {
-  const d = p.diferenca, por = p.situacao === 'diferente' ? '<div class="s">A nota saiu <b class="ru">' + reais(Math.abs(d)) + (d > 0 ? ' a mais' : ' a menos') + '</b> (' + pct(p).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + '%)' + (p.bate_com ? '. Bate com: ' + esc(p.bate_com) : '') + '</div>' : '';
+  const d = p.diferenca, por = p.situacao === 'diferente' ? '<div class="s">A nota saiu <b class="ru">' + reais(Math.abs(d)) + (d > 0 ? ' a mais' : ' a menos') + '</b> (' + pct(p).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + '%)' + (p.bate_com ? '. Bate com: ' + esc(p.bate_com) : '. Sem motivo claro' + ((p.partes || []).length ? '. O que a Shopee mandou: ' + p.partes.map(([n, v]) => esc(n) + ' ' + reais(v)).join(' · ') : '')) + '</div>' : '';
   return '<div class="p"><div class="c"><span>' + br(p.dia) + ' · ' + esc(p.order_sn) + (p.nota ? ' · NF ' + esc(p.nota) : '') + (p.situacao === 'full' ? ' · Full' : '') + '</span><span>' + (p.valor_nota !== null ? 'nota <b>' + reais(p.valor_nota) + '</b>' : 'sem nota') + ' · ' + (p.esperado !== null ? 'esperado <b>' + reais(p.esperado) + '</b>' : 'esperado não informado') + '</span></div>' + por + '</div>';
 }
 const ORDEM = { dif: (a, b) => Math.abs(b.diferenca || 0) - Math.abs(a.diferenca || 0), pct: (a, b) => pct(b) - pct(a), novo: (a, b) => String(b.dia || '').localeCompare(String(a.dia || '')), velho: (a, b) => String(a.dia || '9').localeCompare(String(b.dia || '9')) };
 function pinta() {
   $('lojas').innerHTML = LOJAS.map((l) => { const j = DADOS[l.key]; let h;
     if (!j) h = '<div class="s">Conferindo na Shopee…</div>'; else if (!j.ok) h = '<div class="ru">Não consegui conferir: ' + esc(j.erro) + '</div>';
-    else { const q = $('qual').value, v = j.pedidos.filter((p) => !q || p.situacao === q).sort(ORDEM[$('ordem').value]); h = resumo(j) + v.slice(0, 200).map(linha).join('') + (v.length > 200 ? '<div class="s">Mostrando 200 de ' + v.length + '.</div>' : ''); }
+    else { const q = $('qual').value, v = j.pedidos.filter((p) => !q || p.situacao === q || (q === 'sem_motivo' && p.situacao === 'diferente' && !p.bate_com)).sort(ORDEM[$('ordem').value]); h = resumo(j) + v.slice(0, 200).map(linha).join('') + (v.length > 200 ? '<div class="s">Mostrando 200 de ' + v.length + '.</div>' : ''); }
     return '<section class="l"><h2>' + esc(l.nome) + '</h2>' + h + '</section>'; }).join('');
 }
 let vez = 0;
