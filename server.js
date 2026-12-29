@@ -1133,6 +1133,21 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
   }
 });
 
+/* 29/12/2026 — O VALOR DA NOTA × O QUE A SHOPEE ESPERA (modules/shopee-valor-nf.js): ela começa a conferir em 06/01/2027. Só leitura, só a Shopee.
+   A tela das lojas: GET /valor-nf?k=ADMIN_KEY · os dados de uma: GET /:loja/interno/valor-nf?dias=15 */
+const valorNf = require('./modules/shopee-valor-nf');
+app.get('/:loja/interno/valor-nf', resolverLoja, async (req, res) => {
+  if (!fbsAuthOk(req)) return res.status(401).json({ ok: false, erro: 'chave inválida (é a ADMIN_KEY deste serviço)' });
+  try { res.json(await valorNf.rodar(req.loja, { dias: req.query.dias })); }
+  catch (e) { res.status(502).json({ ok: false, loja: req.loja.key, erro: String((e && e.message) || e).slice(0, 300) }); }
+});
+app.get('/valor-nf', (req, res) => {
+  if (!fbsAuthOk(req)) return res.status(404).send('Not found');
+  const lojas = JSON.stringify(lojasConfiguradas().map((l) => ({ key: l.key, nome: l.nome }))).replace(/</g, '\\u003c');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
+  res.send(require('fs').readFileSync(require('path').join(__dirname, 'modules', 'shopee-valor-nf-tela.html'), 'utf8').replace('/*LOJAS*/[]', () => lojas));
+});
+
 /* 13/09 — QUEM CANCELA É A SHOPEE, e o Bling é espelho: espelho pode não refletir. O
    dono pediu a fonte da verdade depois do caso do 4645 (cancelado por falta de pagamento).
    Esta rota pergunta à Shopee QUAIS pedidos foram cancelados no período — uma listagem

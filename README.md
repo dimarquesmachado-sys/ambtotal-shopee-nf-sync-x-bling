@@ -109,6 +109,8 @@ curl -X POST https://ambtotal-shopee-nf-sync.onrender.com/setup-bling \
 | POST | `/sincronizar/:orderSn` | Forca sincronizacao de 1 pedido |
 | POST | `/sincronizar-ciclo` | Forca ciclo completo agora |
 | GET | `/logs?limit=50` | Ultimas execucoes (precisa Supabase) |
+| GET | `/valor-nf` | Tela: o valor de cada nota x o valor que a Shopee espera, por loja (ADMIN_KEY). So leitura |
+| GET | `/:loja/interno/valor-nf?dias=15` | Os dados da tela, de uma loja (chave no cabecalho X-Admin-Key) |
 | GET | `/estado-ciclo` | Como esta cada loja e o que precisa de alguem (ADMIN_KEY ou INTERNAL_KEY) — o Mover le daqui |
 
 ---
@@ -186,6 +188,7 @@ shopee-nf-sync/
     ├── bling-api.js         # buscar pedido + baixar XML
     ├── shopee-api.js        # auth, listar, uploadInvoice, shipOrder
     ├── sync-engine.js       # ciclo completo + sincronizar 1
+    ├── shopee-valor-nf.js   # o valor da NF-e x o que a Shopee espera (ela confere a partir de 06/01/2027); a tela e shopee-valor-nf-tela.html
     ├── trava-por-loja.js    # quem esta usando cada loja agora (ciclo, pedido unico, troca de NF) — uma nao segura a outra
     ├── login-da-loja.js     # a renovacao do login da Shopee e do Bling: uma por conta, conferida, e que nao se perde com o disco cheio
     ├── estado-do-ciclo.js   # como esta cada loja: ultimo ciclo completo, pedidos que ficaram pra tras e o que precisa de alguem
