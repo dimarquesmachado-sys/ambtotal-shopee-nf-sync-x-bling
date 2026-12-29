@@ -57,164 +57,35 @@ function ymdSP(d) {
 function ymdRotulo(n) { const s = String(n); return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`; }
 
 // ── ETAPA 1: gera as tarefas de um tipo de documento, devolve os request_id ──
-/* 16/09 — AVISO DA SHOPEE (e-mail de 16/09, válido a partir de 30/10/2026): o CNPJ passa a
-   ser OBRIGATÓRIO no generate_fbs_invoices, um por requisição, e precisa ser de filial
-   registrada do seller. Sem isso, a importação das NF-e do Full para de funcionar naquela
-   data — em silêncio do nosso lado, porque hoje a chamada simplesmente não manda o campo.
+/* ═══ O CNPJ NO PEDIDO DAS NOTAS ═══
+   A Shopee avisou em 16/09/2026 que o generate_fbs_invoices ia exigir o CNPJ (um por pedido, de filial registrada) a partir de 30/10/2026. ADIOU, e em 29/12/2026 deu a data nova:
+   11/01/2027 ("até essa data, as APIs continuam funcionando normalmente, sem alterações").
+   ANTES da data ela pode RECUSAR o campo: foi o que fez em 16/09, com a importação parada até o dono tirar a chave do Render. DEPOIS, recusa sem ele. Quem ligava e desligava era ele, no dia
+   certo ("eu nao vou lembrar. vc consegue lembrar?"), e com a data adiada o aviso daqui mandava ligar cedo demais.
+   29/12/2026 — NINGUÉM LIGA NADA. O pedido vai do jeito que a data diz (sem o CNPJ antes, com ele depois); se a Shopee recusar esse jeito, vai do outro, uma vez. A data pode mudar de novo, ou
+   a virada atrasar umas horas, e a busca segue. A env FBS_ENVIAR_CNPJ não é mais lida.
+   O CNPJ o sistema descobre: é o do emitente nas chaves das notas já importadas (o dono confirmou que não há CNPJ separado de filial). FBS_CNPJ_<LOJA> ganha dele, se um dia for outro.
+   O resto do aviso não nos afeta: o `file_name` novo (nós é que nomeamos os zips), os document_type 8 a 13 (só pedimos os que usamos) e o document_status 3, inutilizada (só vem se pedir). */
+/* a data é do calendário de São Paulo: 03:00 UTC = 00:00 lá (em UTC, a virada cairia às 21h do dia 10) */
+const CNPJ_OBRIGATORIO_EM = Date.UTC(2027, 0, 11, 3, 0, 0), CNPJ_DIA = '11/01/2027';
+const jaExigeCnpj = () => Date.now() >= CNPJ_OBRIGATORIO_EM;
 
-   Por que atrás de uma chave (FBS_ENVIAR_CNPJ=1) e não ligado direto: não dá pra testar a API
-   da Shopee daqui, e mandar um campo novo ANTES de a mudança valer pode ser aceito ou pode
-   dar erro — e errar aqui derruba a importação de NF hoje, pra consertar um problema de
-   outubro. Com a chave, o dono liga, confere numa rodada e deixa ligado.
-
-   O que NÃO nos afeta, conferido: o `file_name` novo ({CNPJ}FULLInvoiceXML{n}.zip), porque
-   nós mesmos nomeamos os zips que salvamos; e os document_type novos, porque só pedimos os
-   que já usamos. */
-/* 16/09 — o dono confirmou que NÃO há CNPJ separado de filial: é o mesmo da empresa. Então
-   dá pra descobrir sozinho, sem ele digitar nada: a CHAVE DE ACESSO de toda NF-e que já
-   importamos carrega o CNPJ do emitente nas posições 7 a 20, e nós já guardamos essas chaves
-   por loja pra deduplicar. O dado estava em casa.
-   A env continua existindo e GANHA do descoberto — se um dia a Shopee exigir um CNPJ de
-   filial diferente, é só defini-la, sem mexer em código. */
-// ⚠️ O LEMBRETE DE 30/10 MORA NO CODIGO, NAO NA MEMORIA DE NINGUEM.
-//
-// [stated 16/09] "eu nao vou lembrar. vc consegue lembrar?" — nao de forma
-// confiavel: eu leio minhas anotacoes quando ele fala comigo, mas nada me
-// cutuca numa data.
-//
-// 📌 O que funciona e o que ele mesmo descobriu hoje: principio depende de
-// alguem lembrar; CODIGO AVISA SOZINHO. A data fica aqui, e o aviso aparece
-// justamente quando ele abre o painel pra trabalhar.
-//
-// O QUE ACONTECE, POR FASE:
-//   ate 24/10   silencio (nada a fazer, a Shopee recusa o campo hoje)
-//   25→29/10    AVISO: ligue a env, a virada esta chegando
-//   30/10 em diante, SEM a env:  ALERTA — a busca vai falhar
-//
-// ⚠️ A janela de 5 dias existe pra ele ligar e CONFERIR com calma, em vez de
-// descobrir no dia com o galpao operando.
-// ⚠️ b-tdz2 (Codex, P2): a data e do CALENDARIO DE SAO PAULO, nao UTC.
-//
-// `Date.UTC(2026,9,30)` chega a zero as 21:00 de 29/10 em Sao Paulo — nas
-// 3 horas finais do dia 29 o aviso ja diria "atrasado", e o dono acharia
-// que perdeu o prazo tendo um dia inteiro pela frente.
-//
-// 📌 O resto deste modulo ja trata data em America/Sao_Paulo (ymdSP). Uso
-// 03:00 UTC = 00:00 em SP (UTC-3), entao a virada acontece na meia-noite
-// dele.
-const CNPJ_OBRIGATORIO_EM = Date.UTC(2026, 9, 30, 3, 0, 0);   // 00:00 de 30/10 em SP
-
+/* o que ainda depende de alguém: a loja que usa o Full e de quem não se sabe o CNPJ. Quem declarou que não usa não ouve nada */
 function avisoPrazoCnpj(loja) {
-  // ⚠️ b-av3 (Codex, P2): LOJA SEM FULL NAO PRECISA DESTE AVISO.
-  //
-  // Quem declarou `<PREFIXO>_FBS=0` nao usa Shopee Full — nao vai chamar a
-  // API, nao tem o que ligar, e receberia um alerta urgente sobre um prazo
-  // que nao a atinge.
-  //
-  // 📌 Alerta que nao cabe e como vermelho falso em teste: ensina a ignorar
-  // o que importa. GOOD e Girassol estao nesse caso hoje.
-  if (String(loja && loja.fbs) === 'nao') return null;
-
-  // ⚠️ b-tdz2 (Codex, P2): LIGADO NAO E O MESMO QUE RESOLVIDO.
-  //
-  // Se a env esta ligada mas a loja nao tem CNPJ (empresa nova no Full, sem
-  // nota importada ainda e sem `FBS_CNPJ_<LOJA>`), o `fbsGerar` manda SEM o
-  // campo — e depois de 30/10 a Shopee recusa.
-  //
-  // ⚠️ Eu calava o aviso justamente nesse caso: a env ligada dava a
-  // impressao de resolvido, e o unico sinal restante seria a busca falhando
-  // sem ninguem entender por que.
-  const ligado = String(process.env.FBS_ENVIAR_CNPJ || '') === '1';
-  const temCnpj = !!cnpjDaLoja(loja);
-  // ⚠️ a funcao ja declara `agora` mais abaixo — reuso em vez de duplicar
-  const jaVale = Date.now() >= CNPJ_OBRIGATORIO_EM;
-
-  // ⚠️ b-av7 (Codex, P1) - "LIGADO E COM CNPJ" SO E BOM DEPOIS DA DATA.
-  //
-  // Eu calava o aviso sempre que a env estivesse ligada com CNPJ. Mas ANTES
-  // de 30/10 esse e o PIOR estado possivel: o `fbsGerar` manda o campo, a
-  // Shopee RECUSA (provado em producao hoje) e a importacao esta PARADA
-  // agora — e era justamente aí que eu ficava calado.
-  //
-  // 📌 Quem mais precisa do aviso era quem menos recebia.
-  if (!jaVale && ligado) {
-    return `🚨 ${'FBS_ENVIAR_CNPJ'}=1 esta LIGADO, mas a Shopee so aceita o `
-      + `CNPJ a partir de 30/10/2026 — ate la ela RECUSA o campo e a `
-      + `importacao de XML do Full esta PARADA. DESLIGUE a env no Render e `
-      + `ligue de novo no dia 30.`;
-  }
-  if (jaVale && ligado && temCnpj) return null;   // so DEPOIS da data e resolvido
-
-  const agora = Date.now();
-  const diasPra = Math.ceil((CNPJ_OBRIGATORIO_EM - agora) / 864e5);
-
-  if (diasPra > 5) return null;   // ainda cedo
-
-  const env = 'FBS_ENVIAR_CNPJ=1';
-  if (diasPra > 0) {
-    // ⚠️ b-av4 (Codex): A JANELA DE AVISO TAMBEM TEM OS DOIS MOTIVOS.
-    //
-    // Eu corrigi so a mensagem DEPOIS do prazo. Nos 5 dias ANTES, uma loja
-    // com a env JA ligada mas sem CNPJ ouviria "ligue a env" — que ja esta
-    // ligada. Ela gastaria a janela inteira de preparacao sem descobrir o
-    // que realmente falta.
-    //
-    // 📌 E a janela existe PRA ISSO: descobrir e resolver com calma. Mandar
-    // pro lugar errado a anula.
-    if (ligado) {
-      return `⚠️ FALTAM ${diasPra} DIA(S) pra a Shopee exigir o CNPJ no Full `
-        + `(30/10/2026). ${env} ja esta ligado, mas esta loja NAO TEM CNPJ: `
-        + `nenhuma NF-e importada ainda (de onde ele sairia) e sem `
-        + `FBS_CNPJ_${String(loja.key || '').toUpperCase()}. Defina essa env, `
-        + `ou importe uma nota antes da data.`;
-    }
-    // ⚠️ b-av6 (Codex) - NAO MANDAR LIGAR ANTES DA DATA. CONTRADICAO MINHA.
-    //
-    // A Shopee SO ACEITA o campo a partir de 30/10 — provado em producao
-    // hoje: o dono ligou a env e levou ERROR_SP_SERVICE_UNEXPECTED_V2, com a
-    // importacao parada ate apagar.
-    //
-    // ⚠️ E EU MANDAVA LIGAR NOS 5 DIAS ANTES. Seguir o meu proprio aviso
-    // QUEBRARIA a importacao hoje, pra prevenir algo que so acontece depois.
-    // E o MESMO erro do PR #22, que o dono ja pagou na pele.
-    //
-    // 📌 O aviso agora PREPARA em vez de mandar agir: diz a data, diz pra
-    // deixar pronto, e diz explicitamente pra NAO ligar antes.
-    return `⚠️ FALTAM ${diasPra} DIA(S) pra a Shopee exigir o CNPJ no Full `
-      + `(30/10/2026). NAO ligue ${env} ainda — antes da data a Shopee `
-      + `RECUSA o campo e a importacao para. No dia 30, ligue e rode uma `
-      + `busca pra conferir.`;
-  }
-  // ⚠️ b-av3 (Codex, P2): depois do prazo ha DOIS motivos, e a acao e
-  // diferente. Minha mensagem so falava do primeiro — e mandaria ligar uma
-  // env que JA esta ligada, deixando o dono girando.
-  if (ligado) {
-    return `🚨 A SHOPEE JA EXIGE O CNPJ (desde 30/10/2026). ${env} esta `
-      + `ligado, mas esta loja NAO TEM CNPJ: nenhuma NF-e importada ainda `
-      + `(de onde ele sairia) e sem FBS_CNPJ_${String(loja.key || '').toUpperCase()}. `
-      + `Defina essa env com o CNPJ do emitente, ou importe uma nota primeiro.`;
-  }
-  return `🚨 A SHOPEE JA EXIGE O CNPJ (desde 30/10/2026) e ${env} NAO esta `
-    + `ligado. A busca de XML do Shopee Full vai FALHAR ate ligar. `
-    + `Render > Shopee-Sync-Organizar-Envio-Coleta > Environment.`;
+  if (String(loja && loja.fbs) === 'nao' || cnpjDaLoja(loja)) return null;
+  const falta = `esta loja NAO TEM CNPJ: nenhuma NF-e importada ainda (de onde ele sairia) e sem FBS_CNPJ_${String(loja.key || '').toUpperCase()}. `
+    + `Defina essa env com o CNPJ do emitente, ou importe uma nota primeiro. Se ela nao usa o Shopee Full, declare ${loja.prefixo || '<PREFIXO>'}_FBS=0.`;
+  if (jaExigeCnpj()) return `🚨 A SHOPEE JA EXIGE O CNPJ no Full (desde ${CNPJ_DIA}), e ${falta}`;
+  const dias = Math.ceil((CNPJ_OBRIGATORIO_EM - Date.now()) / 864e5);
+  return dias > 5 ? null : `⚠️ FALTAM ${dias} DIA(S) pra a Shopee exigir o CNPJ no Full (${CNPJ_DIA}), e ${falta}`;
 }
 
-/* 28/12/2026 (Codex A245 — "A instrução de recuperação manda desligar um campo obrigatório desde outubro"): o que dizer quando a
-   Shopee RECUSA a geração, no MESMO calendário do aviso de prazo. Com o envio do CNPJ ligado, qualquer erro mandava DESLIGAR a
-   env — certo até 29/10, errado de 30/10 em diante: seguir a instrução tirava um campo que a Shopee exige. Agora:
-     antes da data, ligado          → desligar (a Shopee ainda recusa o campo);
-     da data em diante, sem CNPJ    → o que falta (a mesma frase do aviso de prazo);
-     da data em diante, com o CNPJ  → a etapa que falhou, tentar de novo, e conferir o CNPJ se repetir — nunca desligar. */
+/* o que dizer quando a Shopee RECUSA o pedido (Codex A245). Nunca manda ligar nem desligar nada: os dois jeitos já foram tentados */
 function conselhoDaRecusa(loja) {
-  const ligado = String(process.env.FBS_ENVIAR_CNPJ || '') === '1';
-  const naoESemFull = ' — ISTO NAO E "empresa sem Full": e erro da API. NAO declare ' + loja.prefixo + '_FBS=0 por causa disto.';
-  if (Date.now() < CNPJ_OBRIGATORIO_EM) {
-    return ligado ? ' — FBS_ENVIAR_CNPJ esta LIGADO. A Shopee so aceita o campo CNPJ a partir de 30/10/2026; DESLIGUE a env e a busca volta.' : naoESemFull;
-  }
-  const falta = avisoPrazoCnpj(loja);
+  const falta = jaExigeCnpj() ? avisoPrazoCnpj(loja) : null, cnpj = cnpjDaLoja(loja);
   if (falta) return ' — ' + falta;
-  return naoESemFull + ' A etapa que falhou foi o pedido das notas (generate_fbs_invoices): a proxima busca tenta de novo sozinha, '
-    + 'ou rode agora (Ctrl+Alt+S). Se repetir, confira se o CNPJ enviado (final ' + String(cnpjDaLoja(loja) || '').slice(-6) + ') e o do cadastro da loja na Shopee — o CNPJ e obrigatorio desde 30/10/2026, deixe FBS_ENVIAR_CNPJ=1.';
+  return ' — ISTO NAO E "empresa sem Full": e erro da API. NAO declare ' + loja.prefixo + '_FBS=0 por causa disto. A etapa que falhou foi o pedido das notas (generate_fbs_invoices): '
+    + 'a proxima busca tenta de novo sozinha, ou rode agora (Ctrl+Alt+S).' + (cnpj ? ' Se repetir, confira se o CNPJ da loja (final ' + cnpj.slice(-6) + ') e o do cadastro dela na Shopee.' : '');
 }
 
 function cnpjDaChave(chave) {
@@ -242,34 +113,25 @@ function cnpjDaLoja(loja) {
   } catch (e) { return null; }
 }
 
+/* a recusa que não é do CNPJ: login, assinatura, permissão, limite, sistema ocupado. Pedir de novo do outro jeito não resolve, e gasta o limite */
+const NAO_E_DO_CNPJ = /auth|token|sign|permission|limit|too_many|busy/i;
+const _serviu = new Map();   /* loja + fase da data → o jeito que a Shopee aceitou por último: a próxima busca começa por ele, sem levar a mesma recusa toda vez */
 async function fbsGerar(loja, start, end, documentType, fileType = 1, documentStatus = 1) {
-  const bd = { start, end, document_type: documentType, file_type: fileType, document_status: documentStatus };
-  if (String(process.env.FBS_ENVIAR_CNPJ || '') === '1') {
-    const cnpj = cnpjDaLoja(loja);
-    if (cnpj) bd.cnpj = cnpj;
-    else {
-      /* 16/09 — NÃO derruba. A pergunta do dono ("e se uma empresa passar a ter Full?")
-         expôs que meu `throw` aqui quebrava o desenho de 13/09: sem CNPJ descoberto, a
-         empresa passava a FALHAR onde antes saía calma dizendo que não havia documento.
-         E o caso mais comum disso é justamente quem não tem Full — Girassol e GOOD hoje.
-         Avisar e seguir sem o campo é melhor nos dois tempos: até 30/10 a Shopee ainda
-         aceita sem CNPJ, então nada muda; depois de 30/10 ela recusa, e recusar é o MESMO
-         resultado que a empresa sem Full já tinha. Quem tem Full não cai aqui: basta uma
-         nota importada pra o CNPJ sair da chave de acesso.
-         O ovo-e-galinha real — empresa COM Full, nenhuma nota ainda, depois de 30/10 — é
-         pra isso que a env existe. */
-      console.warn('[' + loja.key + ' FBS] sem CNPJ pra mandar: nenhuma NF-e importada ainda. ' +
-        'Se esta empresa TEM Shopee Full, a primeira importação já resolve (o CNPJ sai da chave de ' +
-        'acesso) ou defina FBS_CNPJ_' + String(loja.key || '').toUpperCase() + '. Se ela NÃO tem Full, ' +
-        'declare ' + (loja.prefixo || '<PREFIXO>') + '_FBS=0 e a rotina sai limpa. Seguindo sem o campo — ' +
-        'a partir de 30/10/2026 a Shopee recusa a requisição sem CNPJ.');
+  const cnpj = cnpjDaLoja(loja), exige = jaExigeCnpj(), fase = loja.key + '|' + exige, com = _serviu.has(fase) ? _serviu.get(fase) : exige;
+  const recusas = [];
+  for (const leva of cnpj ? [com, !com] : [false]) {
+    const bd = { start, end, document_type: documentType, file_type: fileType, document_status: documentStatus }; if (leva) bd.cnpj = cnpj;
+    /* (a resposta que se perdeu sobe daqui como erro, e não vai do outro jeito: a Shopee pode ter gerado — A280) */
+    const { ok, data } = await shopee.shopeeApiCall(loja, '/api/v2/order/generate_fbs_invoices', 'POST', { batch_download: bd }, null);
+    if (ok && !(data && data.error)) {
+      if (cnpj) _serviu.set(fase, leva);
+      if (recusas.length) console.warn(`[${loja.key} FBS] a Shopee recusou o pedido ${leva ? 'sem' : 'com'} o CNPJ (${recusas[0]}) e aceitou ${leva ? 'com' : 'sem'} ele: sigo assim.`);
+      return ((data && data.result_list) || []).map(r => r.request_id).filter(x => x != null);
     }
+    const recusa = JSON.stringify(data && (data.error || data)); if (!recusas.includes(recusa)) recusas.push(recusa);
+    if (!(data && data.error) || NAO_E_DO_CNPJ.test(String(data.error))) break;
   }
-  const body = { batch_download: bd };
-  const { ok, data } = await shopee.shopeeApiCall(loja, '/api/v2/order/generate_fbs_invoices', 'POST', body, null);
-  if (!ok || (data && data.error)) throw new Error(`generate_fbs_invoices erro: ${JSON.stringify(data && (data.error || data))}`);
-  const lista = (data && data.result_list) || [];
-  return lista.map(r => r.request_id).filter(x => x != null);
+  throw new Error(`generate_fbs_invoices erro: ${recusas.join(' e ')}`);
 }
 
 // ── ETAPA 2: checa status até todos saírem de PROCESSING ──
@@ -864,7 +726,7 @@ async function rotina(loja, opts = {}) {
   // o caminho da empresa SEM Full — o unico que passa por ali.
   //
   // 📌 E a regra 4.4 do dono, literal: "node --check NAO pega TDZ".
-// ⚠️ o lembrete de 30/10 aparece AQUI — na rotina que roda no cron e no
+// ⚠️ o lembrete do CNPJ (avisoPrazoCnpj) aparece AQUI — na rotina que roda no cron e no
   // painel. E o unico lugar que o dono olha de verdade.
   //
   // 📌 Vai no LOG e no CAMPO da resposta: o log pega o cron (que roda
@@ -917,8 +779,7 @@ async function rodada(loja, opts, avisoPrazo) {
     // ⚠️ b-erro-cnpj - ERRO DA API NAO E "NAO TEM FULL".
     //
     // [stated 16/09] o dono ligou `FBS_ENVIAR_CNPJ=1` e a Shopee recusou com
-    // `ERROR_SP_SERVICE_UNEXPECTED_V2` — ela ainda NAO aceita o campo antes
-    // de 30/10. Mas a mensagem daqui disse:
+    // `ERROR_SP_SERVICE_UNEXPECTED_V2` — ela ainda NAO aceitava o campo. Mas a mensagem daqui disse:
     //
     //   "a Shopee não gerou documento de Full — se esta empresa não usa
     //    Full, declare AMB_SYNC_FBS=0 pra sair do ciclo"
@@ -1034,7 +895,7 @@ async function rodada(loja, opts, avisoPrazo) {
     // ⚠️ b-tdz2 (Codex, P2): o retorno de SUCESSO nao levava o aviso.
     //
     // E o caso MAIS COMUM: a Shopee responde, ha notas, tudo certo — e
-    // era justamente aí que o lembrete de 30/10 sumia do painel. O aviso
+    // era justamente aí que o lembrete do CNPJ sumia do painel. O aviso
     // so aparecia quando algo dava errado, que e quando ele menos ajuda.
     aviso_prazo: avisoPrazo,
     periodo: { de: ymdRotulo(start), ate: ymdRotulo(end) },

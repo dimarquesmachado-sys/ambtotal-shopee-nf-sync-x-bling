@@ -12,7 +12,7 @@ const AdmZip = require('adm-zip');
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'fbs-emit-'));
 process.on('exit', () => { try { fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true }); } catch (e) { /* segue */ } });
 process.env.FBS_STATUS_ESPERA_MS = '1'; process.env.FBS_STATUS_MAX_TENT = '2'; process.env.FBS_DOC_TYPES = '4';
-delete process.env.FBS_ENVIAR_CNPJ; delete process.env.FBS_CNPJ_AMB;
+delete process.env.FBS_CNPJ_AMB;
 let zipAtual = null;
 require.cache[require.resolve('node-fetch')] = { id: 'node-fetch', filename: require.resolve('node-fetch'), loaded: true, exports: async () => ({ ok: true, status: 200, arrayBuffer: async () => zipAtual }) };
 const shopee = require('../modules/shopee-api'), fbs = require('../modules/fbs-nf'), raio = require('../modules/fbs-raio-x');
@@ -108,21 +108,19 @@ const naData = (iso, fn) => { Date.now = () => Date.parse(iso); try { return fn(
   assert.deepStrictEqual([doLote('saida'), r.rodada.estado], [[31], 'completa'], 'com o CNPJ definido, segue');
   delete process.env.FBS_CNPJ_AMB;
 
-  /* ═══ A245 — o conselho quando a Shopee recusa, na data ═══ */
+  /* ═══ A245 — o conselho quando a Shopee recusa, na data (29/12: a exigência do CNPJ passou pra 11/01/2027, e ninguém liga nem desliga nada) ═══ */
   limpo();
-  const conselho = (iso, env, comNota) => { if (env === null) delete process.env.FBS_ENVIAR_CNPJ; else process.env.FBS_ENVIAR_CNPJ = env; if (comNota) process.env.FBS_CNPJ_AMB = AMB; else delete process.env.FBS_CNPJ_AMB; return naData(iso, () => fbs.conselhoDaRecusa(LOJA)); };
-  assert.ok(/DESLIGUE a env/.test(conselho('2026-10-29T23:59:00-03:00', '1', true)), 'até 29/10 à noite (São Paulo), ligado: desligar');
-  assert.ok(/NAO declare AMB_SYNC_FBS=0/.test(conselho('2026-10-20T10:00:00-03:00', null, true)));
-  const dez = conselho('2026-12-28T10:00:00-03:00', '1', true);
-  assert.ok(!/DESLIGUE/i.test(dez) && /generate_fbs_invoices/.test(dez) && /tenta de novo/.test(dez) && /deixe FBS_ENVIAR_CNPJ=1/.test(dez) && /NAO declare AMB_SYNC_FBS=0/.test(dez), 'A245: em dezembro, tudo certo com o CNPJ: a etapa e tentar de novo — ' + dez);
-  assert.ok(!/DESLIGUE/i.test(conselho('2026-10-30T00:00:00-03:00', '1', true)), 'a virada é a meia-noite de São Paulo');
-  assert.ok(/JA EXIGE O CNPJ/.test(conselho('2026-12-28T10:00:00-03:00', '1', false)) && /JA EXIGE O CNPJ/.test(conselho('2026-12-28T10:00:00-03:00', null, true)), 'sem o CNPJ, ou com a chave desligada: o que falta');
-  process.env.FBS_ENVIAR_CNPJ = '1'; process.env.FBS_CNPJ_AMB = AMB; recusa = 'ERROR_SP_SERVICE_UNEXPECTED_V2';
-  if (agoraReal() >= Date.UTC(2026, 9, 30, 3)) {
-    r = await fbs.rotina(LOJA, { dias: 1 });
-    assert.ok(/ERROR_SP_SERVICE_UNEXPECTED_V2/.test(r.motivo) && !/DESLIGUE/i.test(r.motivo) && /tenta de novo/.test(r.motivo) && r.sem_documento === true && r.rodada.estado === 'falha', 'a rotina usa o mesmo conselho: ' + r.motivo);
+  const conselho = (iso, comNota) => { if (comNota) process.env.FBS_CNPJ_AMB = AMB; else delete process.env.FBS_CNPJ_AMB; return naData(iso, () => fbs.conselhoDaRecusa(LOJA)); };
+  for (const iso of ['2026-12-28T10:00:00-03:00', '2027-01-10T23:59:00-03:00', '2027-01-11T00:00:00-03:00', '2027-02-01T10:00:00-03:00']) { const c = conselho(iso, true);
+    assert.ok(!/DESLIGUE|LIGUE|FBS_ENVIAR/i.test(c) && /generate_fbs_invoices/.test(c) && /tenta de novo sozinha/.test(c) && /NAO declare AMB_SYNC_FBS=0/.test(c) && /final 000199/.test(c), 'A245: a etapa, tentar de novo, e conferir o CNPJ se repetir — ' + iso + c); }
+  assert.ok(/JA EXIGE O CNPJ/.test(conselho('2027-01-11T00:00:00-03:00', false)) && /FBS_CNPJ_AMB/.test(conselho('2027-01-11T00:00:00-03:00', false)), 'sem o CNPJ, depois da data: o que falta');
+  assert.ok(/NAO declare AMB_SYNC_FBS=0/.test(conselho('2027-01-10T23:59:00-03:00', false)), 'a virada é a meia-noite de São Paulo');
+  process.env.FBS_CNPJ_AMB = AMB; recusa = 'ERROR_SP_SERVICE_UNEXPECTED_V2';
+  for (const iso of ['2026-12-29T12:00:00-03:00', '2027-01-20T12:00:00-03:00']) {
+    Date.now = () => Date.parse(iso); try { r = await fbs.rotina(LOJA, { dias: 1 }); } finally { Date.now = agoraReal; }
+    assert.ok(/ERROR_SP_SERVICE_UNEXPECTED_V2/.test(r.motivo) && !/LIGUE/i.test(r.motivo) && /tenta de novo/.test(r.motivo) && r.sem_documento === true && r.rodada.estado === 'falha', 'a rotina usa o mesmo conselho: ' + r.motivo);
   }
-  recusa = null; delete process.env.FBS_ENVIAR_CNPJ; delete process.env.FBS_CNPJ_AMB;
+  recusa = null; delete process.env.FBS_CNPJ_AMB;
 
   /* ═══ A247 — sem a lista, o raio-x não afirma ausência ═══ */
   const c1 = chave(51, AMB);
