@@ -96,9 +96,11 @@ app.get('/health', (req, res) => res.json({ ok: true, ts: new Date().toISOString
 // XMLs novos e sobe na tela de importação, entrando como loja Shopee + unidade
 // Shopee FULL, com Lançar Contas SIM e Estoque NÃO.
 // Auth por ?k=ADMIN_KEY (ou INTERNAL_KEY). Middleware resolverLoja valida :loja.
+// 29/12/2026 — a chave também vem no cabeçalho X-Admin-Key: a Toolbox 2.1.68 parou de mandá-la no endereço (o endereço
+// aparece na aba Rede do navegador, no print dela e em registro de servidor). O `?k=` segue valendo pra Toolbox antiga.
 // =============================================================================
 function fbsAuthOk(req) {
-  const chave = String(req.headers['x-internal-key'] || req.query.k || '').trim();
+  const chave = String(req.headers['x-admin-key'] || req.headers['x-internal-key'] || req.query.k || '').trim();
   const chavesOk = [process.env.INTERNAL_KEY, process.env.ADMIN_KEY].filter(Boolean).map(s => String(s).trim());
   return chavesOk.some(cv => chave === cv || chave.replace(/ /g, '+') === cv);
 }
@@ -111,7 +113,9 @@ app.use('/:loja/fbs', (req, res, next) => {
   const origem = req.headers.origin || '';
   if (/^https:\/\/(www\.)?bling\.com\.br$/.test(origem)) {
     res.setHeader('Access-Control-Allow-Origin', origem);
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    /* 29/12/2026: o X-Admin-Key pode vir da aba do Bling — sem isto o navegador barra o pedido antes de enviá-lo (a
+       pré-consulta, OPTIONS, vem sem a chave e é respondida logo abaixo, antes de qualquer rota) */
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Vary', 'Origin');
   }
