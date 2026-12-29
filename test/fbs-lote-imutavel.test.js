@@ -13,7 +13,6 @@ const AdmZip = require('adm-zip');
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'fbs-lote-'));
 process.env.FBS_STATUS_ESPERA_MS = '1';
 process.env.FBS_STATUS_MAX_TENT = '3';
-delete process.env.FBS_ENVIAR_CNPJ;
 
 /* o download do ZIP (node-fetch) — trocado ANTES de carregar o módulo */
 let baixar = () => null;   // (link) => Buffer | null (null = HTTP 500)
