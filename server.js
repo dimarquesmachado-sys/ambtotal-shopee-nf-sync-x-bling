@@ -860,7 +860,6 @@ app.get('/:loja/oauth/callback-shopee', resolverLoja, async (req, res) => {
 // estoquista sempre encontra indice quente (~2s).
 // =============================================================================
 // 23/12/2026 (Codex A267): a construcao foi pro modulo (testavel), com as marcas do que nao deu pra ler.
-const _confNf = require('./modules/shopee-nf-conferencia');
 const _consDev = require('./modules/shopee-consulta-devolucao');
 const construirIndiceTracking = _consDev.construirIndiceTracking;
 const _listaDev = require('./modules/shopee-lista-devolucoes');
@@ -1479,79 +1478,25 @@ app.post('/sincronizar-ciclo', async (req, res) => {
 // A trava da loja e compartilhada com o cron (Codex PR#4: sem isso o ciclo agendado de 5-10min processaria o
 // mesmo pedido no meio do lote, gerando upload duplicado e resultado nao confiavel).
 
-const _resync = { rodando: false, inicio: null, fim: null, total: 0, feitos: 0, trocadas: 0, recusadas: 0, falhas: 0, resultados: [] };
-
-// Troca a NF de UM pedido na Shopee. Diferente do processarPedido do engine:
-// (a) nao mexe em envio nenhum (os pedidos ja foram postados);
-// (b) recusa da Shopee ("already/duplicate/arranged") NAO e sucesso — vira
-//     'recusada_shopee', que e exatamente o caso que precisa de mao humana.
-async function trocarNfNaShopee(loja, orderSn) {
-  /* 28/12 (Codex A256): no Full a nota e da Shopee — nada nosso sobe, nem por aqui */
-  const quem = await shopee.ehPedidoFull(loja, orderSn);
-  if (quem.full || quem.desconhecido) return { order_sn: orderSn, status: quem.full ? 'full_shopee_ignorado' : 'logistica_a_conferir', detalhe: quem.full ? 'Shopee Full: a NF-e e da Shopee' : 'nao deu pra saber se o envio e nosso (' + quem.motivo + ') — tente de novo' };
-  // pedidos ANTIGOS (o caso deste conserto) nao aparecem nas 10 primeiras da lista
-  // que o Bling devolve — aqui vale varrer varias paginas ate achar o casamento exato
-  const pedido = await bling.buscarPedidoPorNumeroLoja(loja, orderSn, { maxPaginas: 12 });
-  if (!pedido) return { order_sn: orderSn, status: 'pedido_nao_encontrado_no_bling', detalhe: 'nao achei esse order_sn nas ultimas ~1200 vendas do Bling' };
-
-  const nfeId = await bling.buscarNfPorPedido(loja, pedido.id);
-  if (!nfeId) return { order_sn: orderSn, status: 'pedido_sem_nf_no_bling', pedido_bling_id: pedido.id };
-
-  const nf = await bling.baixarXmlAutorizado(loja, nfeId);
-  try {
-    await shopee.uploadInvoice(loja, orderSn, nf.xmlConteudo, nf.chave, nf.numero);
-  } catch (e) {
-    const msg = String(e.message || '');
-    if (/already|duplicat|arranged/i.test(msg)) {
-      return { order_sn: orderSn, status: 'recusada_shopee', nf_correta: nf.numero, detalhe: 'Shopee nao aceitou substituir — trocar no painel', erro: msg.slice(0, 180) };
-    }
-    return { order_sn: orderSn, status: 'erro_upload', nf_correta: nf.numero, detalhe: msg.slice(0, 180) };
-  }
-  _confNf.anotarNotaEnviada(loja.key, orderSn, nf.chave);   // (28/12, A257)
-  await log.logSync({ order_sn: orderSn, loja: loja.key, pedido_bling_id: pedido.id, nfe_id: nfeId, chave_acesso: nf.chave, status: 'sucesso', etapa: 'resync_nf' });
-  return { order_sn: orderSn, status: 'nf_trocada', nf_correta: nf.numero, chave: nf.chave };
-}
+const _trocaNf = require('./modules/troca-de-nf'), _pecasDaTroca = { shopee, bling, log };   // 28/12 (Codex A279): um lote por loja, em disco
 
 // GET de proposito: o operador usa o NAVEGADOR (a rota irma so aceita POST).
-// Roda em BACKGROUND e responde na hora; progresso com &status=1.
+// Roda em BACKGROUND e responde na hora; progresso com &status=1. Parou no meio (deploy): continua sozinho; &continuar=1 e &descartar=1 decidem na mao.
 app.get('/:loja/resync-nfs', resolverLoja, async (req, res) => {
   if (!adminOk(req)) return res.status(404).send('Not found');
-
-  if (req.query.status) return res.json(_resync);
-  if (_resync.rodando) return res.json({ ok: true, ja_rodando: true, ..._resync });
-
-  // Codex PR#4: order_sn repetido faria o 2o upload voltar como 'already' e o
-  // relatorio acusaria o MESMO pedido como trocado E precisando de mao humana
-  const sns = [...new Set(String(req.query.sns || '').split(',').map(s => s.trim()).filter(Boolean))];
-  if (!sns.length) return res.status(400).json({ ok: false, erro: 'use ?sns=ORDER_SN1,ORDER_SN2,...&k=ADMIN_KEY' });
-  if (sns.length > 100) return res.status(400).json({ ok: false, erro: `maximo 100 por vez (recebi ${sns.length})` });
-
-  const lojaKey = req.loja.key;
-  const soltar = trava.pegar(lojaKey, 'troca de NF em lote');   // segura o cron DESTA loja enquanto o lote roda (28/12, A275)
-  if (!soltar) return res.status(409).json({ ok: false, erro: trava.recado(lojaKey) });
-  Object.assign(_resync, { rodando: true, inicio: new Date().toISOString(), fim: null, total: sns.length, feitos: 0, trocadas: 0, recusadas: 0, falhas: 0, resultados: [], loja: lojaKey });
-
-  (async () => {
-    for (const sn of sns) {
-      let linha;
-      try {
-        linha = await trocarNfNaShopee(getConfigLoja(lojaKey), sn);
-      } catch (e) {
-        linha = { order_sn: sn, status: 'erro', detalhe: String(e.message || e).slice(0, 200) };
-      }
-      if (linha.status === 'nf_trocada') _resync.trocadas++;
-      else if (linha.status === 'recusada_shopee') _resync.recusadas++;
-      else _resync.falhas++;
-      _resync.resultados.push(linha);
-      _resync.feitos++;
-      await new Promise(r => setTimeout(r, 1500));
-    }
-    console.log(`[resync-nfs][${lojaKey}] fim — ${_resync.trocadas} trocada(s), ${_resync.recusadas} recusada(s), ${_resync.falhas} falha(s) de ${_resync.total}`);
-  })().catch(e => { _resync.erro_fatal = String(e.message || e).slice(0, 200); })
-    .finally(() => { _resync.rodando = false; _resync.fim = new Date().toISOString(); soltar(); });
-
-  res.json({ ok: true, iniciado: true, total: sns.length, loja: lojaKey, acompanhe: `/${lojaKey}/resync-nfs?status=1&k=SUA_ADMIN_KEY` });
+  const lojaKey = req.loja.key, acompanhe = `/${lojaKey}/resync-nfs?status=1&k=SUA_ADMIN_KEY`;
+  const dizer = (r) => { const { http, ...corpo } = r; return res.status(http || 200).json(corpo); };
+  try {
+    if (req.query.status) return res.json(_trocaNf.estado(lojaKey));
+    if (String(req.query.descartar || '') === '1') return dizer(_trocaNf.descartar(lojaKey));
+    if (String(req.query.continuar || '') === '1') return dizer(Object.assign(_trocaNf.continuar(getConfigLoja(lojaKey), _pecasDaTroca), { loja: lojaKey, acompanhe }));
+    const agora = _trocaNf.estado(lojaKey);
+    if (agora.rodando) return res.json({ ok: true, ja_rodando: true, ...agora });
+  } catch (e) { return res.status(500).json({ ok: false, erro: String(e.message || e) }); }
+  const r = _trocaNf.comecar(getConfigLoja(lojaKey), String(req.query.sns || '').split(','), _pecasDaTroca);
+  return dizer(r.ok ? { ok: true, iniciado: true, total: r.total, loja: lojaKey, acompanhe } : r);
 });
+if (!SEM_AGENDAS) setTimeout(() => { _trocaNf.retomar(lojasConfiguradas(), _pecasDaTroca).catch(e => console.error('[resync-nfs] retomada:', e.message)); }, 20 * 1000);
 
 /* 13/09 — CONSULTA DO VÍNCULO NF ↔ PEDIDO DA SHOPEE (Full). A nota do Full entra no
    Bling sem ligação com o pedido e, autorizada, não pode mais ser editada — o vínculo
