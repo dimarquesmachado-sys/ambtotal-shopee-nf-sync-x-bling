@@ -21,22 +21,24 @@ const dia = (s) => (Number(s) > 0 ? new Date(Number(s) * 1000 - 3 * 3600e3).toIS
 
 /* A conta que a Shopee publicou (aviso 1664): produtos − descontos da loja − o MENOR entre (descontos pagos pela Shopee) e (comissão + taxa de serviço) + frete pago pelo comprador + acréscimo
    do parcelamento. As parcelas vêm no pedido ou por item (invoice_values.item_breakdown, somado aqui). Os nomes mudaram entre os avisos: valem os dois. */
-const NOMES = { seller_discount: 'desconto da loja', voucher_from_seller: 'cupom da loja', pix_discount_seller: 'desconto do Pix pago pela loja', shopee_discount: 'desconto da Shopee', voucher_from_shopee: 'cupom da Shopee',
-  pix_discount_shopee: 'desconto do Pix pago pela Shopee', payment_promotion: 'promoção do meio de pagamento', coins: 'moedas Shopee', buyer_paid_shipping_fee: 'frete pago pelo comprador', buyer_transaction_fee: 'juros do parcelamento' };
+/* o que faz a nota sair A MAIS (o Bling não descontou) e A MENOS (não somou, ou descontou o que não entra na conta) */
+const A_MAIS = { seller_discount: 'desconto da loja', voucher_from_seller: 'cupom da loja', pix_discount_seller: 'desconto do Pix pago pela loja', shopee_discount: 'desconto da Shopee', voucher_from_shopee: 'cupom da Shopee', pix_discount_shopee: 'desconto do Pix pago pela Shopee' };
+const A_MENOS = { buyer_paid_shipping_fee: 'frete pago pelo comprador', buyer_transaction_fee: 'juros do parcelamento', payment_promotion: 'promoção do meio de pagamento', coins: 'moedas Shopee' };
 const DA_SHOPEE = ['shopee_discount', 'voucher_from_shopee', 'pix_discount_shopee'], TAXAS = ['commission_fee', 'commision_fee', 'service_fee'];
-function componentes(iv) {
-  const r = {}, itens = Array.isArray(iv.item_breakdown) ? iv.item_breakdown.filter(Boolean) : [];
-  for (const k of [...Object.keys(NOMES), ...TAXAS]) { const c = cent(iv[k]) || itens.reduce((s, x) => s + (cent(x[k]) || 0), 0); if (c) r[k] = Math.abs(c); }
-  const pago = DA_SHOPEE.reduce((s, k) => s + (r[k] || 0), 0), teto = TAXAS.reduce((s, k) => s + (r[k] || 0), 0);
-  if (teto && pago > teto) r.acima_do_teto = pago - teto;
-  return r;
+/* as parcelas que podem explicar uma diferença daquele lado → [[nome, centavos]] */
+function parcelas(iv, aMais) {
+  const itens = Array.isArray(iv.item_breakdown) ? iv.item_breakdown.filter(Boolean) : [], le = (k) => Math.abs(cent(iv[k]) || itens.reduce((s, x) => s + (cent(x[k]) || 0), 0)), soma = (l) => l.reduce((s, k) => s + le(k), 0);
+  const pago = soma(DA_SHOPEE), teto = soma(TAXAS), passou = teto > 0 && pago > teto;
+  /* passou do teto da comissão: o que entra na nota é o teto, e não cada desconto da Shopee inteiro */
+  const r = Object.entries(aMais ? A_MAIS : A_MENOS).filter(([k]) => !(passou && DA_SHOPEE.includes(k))).map(([k, nome]) => [nome, le(k)]);
+  if (passou) r.push(aMais ? ['desconto da Shopee até o teto da comissão', teto] : ['desconto da Shopee acima da comissão', pago - teto]);
+  return r.filter(([, v]) => v > 0);
 }
-/* a diferença bate com uma parcela só, ou com a soma de duas? Se der com mais de uma, não diz: seria palpite */
-function bateCom(dif, comp) {
-  const d = Math.abs(dif), x = Object.entries(comp).filter(([k]) => NOMES[k] || k === 'acima_do_teto').map(([k, v]) => [NOMES[k] || 'desconto da Shopee acima da comissão', v]), um = x.filter(([, v]) => Math.abs(v - d) <= 1);
-  if (um.length) return um.length === 1 ? um[0][0] : null;
-  const dois = []; for (let i = 0; i < x.length; i++) for (let j = i + 1; j < x.length; j++) if (Math.abs(x[i][1] + x[j][1] - d) <= 1) dois.push(x[i][0] + ' + ' + x[j][0]);
-  return dois.length === 1 ? dois[0] : null;
+/* a diferença bate com uma parcela, ou com a soma de duas? (Codex #68: as duas buscas, sempre) Com mais de uma explicação, não diz: seria palpite */
+function bateCom(dif, iv) {
+  const x = parcelas(iv, dif > 0), bate = (v) => Math.abs(v - Math.abs(dif)) <= 1, r = x.filter(([, v]) => bate(v)).map(([n]) => n);
+  for (let i = 0; i < x.length; i++) for (let j = i + 1; j < x.length; j++) if (bate(x[i][1] + x[j][1])) r.push(x[i][0] + ' + ' + x[j][0]);
+  return r.length === 1 ? r[0] : null;
 }
 /* o 1º aviso dizia lista, o 2º mostra um objeto. Lista com mais de um: não se sabe qual vale */
 function valores(p) { const v = p.invoice_values, x = Array.isArray(v) ? (v.length === 1 ? v[0] : null) : v; return x && typeof x === 'object' ? x : {}; }
@@ -49,7 +51,7 @@ function conferir(p) {
   if (esperado === null) return Object.assign(r, { situacao: 'sem_esperado' });
   if (!temNota || valor === null) return Object.assign(r, { situacao: 'sem_nota' });
   r.diferenca = valor - esperado; const igual = Math.abs(r.diferenca) <= 1;   /* 1 centavo é arredondamento */
-  return Object.assign(r, { situacao: igual ? 'igual' : 'diferente', bate_com: igual ? null : bateCom(r.diferenca, componentes(iv)) });
+  return Object.assign(r, { situacao: igual ? 'igual' : 'diferente', bate_com: igual ? null : bateCom(r.diferenca, iv) });
 }
 
 const recusa = (r) => String((r && r.data && (r.data.message || r.data.error)) || 'a Shopee não respondeu a lista').slice(0, 160);
