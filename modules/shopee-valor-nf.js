@@ -1,7 +1,8 @@
 'use strict';
 /* modules/shopee-valor-nf.js — 29/12/2026: O VALOR DA NF-e × O VALOR QUE A SHOPEE ESPERA.
-   O aviso da Shopee que o dono trouxe: a partir de 06/01/2027 ela passa a conferir o valor total da nota, aos poucos; "divergências significativas" podem bloquear o pedido. O valor que ela
+   O aviso da Shopee que o dono trouxe: a partir de 12/01/2027 (a data já foi 01/01 e 06/01) ela passa a conferir o valor total da nota, aos poucos; "divergências significativas" podem bloquear o pedido. O valor que ela
    aceita vem no próprio pedido (get_order_detail › invoice_values.invoice_expected_value, só se pedir), e a nota que ela já tem também (invoice_data.total_value).
+   30/12/2026: ela avisou que os campos do invoice_values estão com erro do lado dela, e que avisa quando corrigir: até lá a tela diz que a diferença pode ser da Shopee.
    Quem faz a nota é o Bling, com o que ele importou do pedido (produtos, descontos, frete, juros). Aqui ninguém corrige nota nem segura envio: a conferência mostra, ANTES da data, quantas
    notas sairiam diferentes, de quanto, e com que parcela do pedido a diferença bate — é o que diz qual ajuste fazer no Bling.
    SÓ LEITURA, só a Shopee (nada no Bling). Sem dado de comprador. "Não sei" não vira zero: sem o valor esperado, ou sem a nota, o pedido fica à parte.
