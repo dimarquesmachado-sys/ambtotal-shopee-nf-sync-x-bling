@@ -21,12 +21,13 @@ const ESPERA_PESSOA = {
   nf_divergente_na_shopee: 'a nota que está na Shopee não é a desta venda',
   nf_a_conferir: 'a Shopee diz que já tem nota, mas não deu pra confirmar qual',
   xml_nf_invalido: 'o XML da nota não confere com a do Bling',
+  nf_presenca_recusada: 'a Shopee recusou a nota porque ela diz que a venda foi presencial. No Bling, o indicador de presença tem que ser 2 (internet): corrigir e emitir outra nota',
   pedido_bling_ambiguo: 'há mais de um pedido no Bling com este número',
   multi_volume_conferir: 'tem mais de um volume: organizar no Seller Center',
   logistica_a_conferir: 'não deu pra saber se o envio é nosso ou da Shopee',
 };
 const MIN = 60000, H = 60 * MIN;
-const LIMITES = { lista: 30 * MIN, adiando: H, semCiclo: 40 * MIN, pessoa: 15 * MIN, erro: 2 * H, parado: 48 * H };
+const LIMITES = { presencial: 24 * H, lista: 30 * MIN, adiando: H, semCiclo: 40 * MIN, pessoa: 15 * MIN, erro: 2 * H, parado: 48 * H };
 const QUEBROU = 'o ciclo parou no meio: ', ATRASADA = new RegExp(require('./shopee-lista-atrasada').MOTIVO);
 const arquivoDe = (lojaKey) => path.join(DATA_DIR, String(lojaKey), 'estado-ciclo.json');
 function ler(lojaKey) { try { const j = JSON.parse(fs.readFileSync(arquivoDe(lojaKey), 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; } catch (e) { return {}; } }
@@ -58,6 +59,7 @@ function anotar(lojaKey, r) {
     ultimo_completo: completo ? agora : antes.ultimo_completo || null,
     lista_falha_desde: falha ? antes.lista_falha_desde || agora : null,
     adiando_desde: r.adiados ? antes.adiando_desde || agora : null,
+    nota_presencial: (r.presenciais || []).length ? Object.assign({ em: agora }, r.presenciais[r.presenciais.length - 1]) : antes.nota_presencial || null,
     pendentes: pend,
   };
   try { fs.mkdirSync(path.dirname(arquivoDe(lojaKey)), { recursive: true }); gravarInteiro(arquivoDe(lojaKey), JSON.stringify(est)); }
@@ -79,6 +81,9 @@ function resumo(loja, { agora = Date.now(), noArDesde = 0 } = {}) {
     const qual = u.listas.aguardando_nf && u.listas.prontos ? 'os pedidos' : u.listas.prontos ? 'os pedidos prontos pra envio' : 'os pedidos que esperam a nota';
     alertas.push({ tipo: 'lista', texto: String(falha).startsWith(QUEBROU) ? falha + ' (desde ' + hora(e.lista_falha_desde) + ')' : 'não consigo ler ' + qual + ' na Shopee desde ' + hora(e.lista_falha_desde) + ' (' + String(falha).slice(0, 160) + ')' });
   }
+  /* 29/12/2026: a última nota que saiu dizendo venda presencial (shopee-nf-conferencia.js). Um dia sem outra assim, o aviso sai */
+  const np = e.nota_presencial;
+  if (np && idade(np.em) < LIMITES.presencial && !(e.pendentes && e.pendentes[np.order_sn] && e.pendentes[np.order_sn].status === 'nf_presenca_recusada')) alertas.push({ tipo: 'nota_presencial', texto: 'a nota ' + np.nf + ' (pedido ' + np.order_sn + ') saiu do Bling como venda presencial (indicador de presença ' + np.valor + '). A Shopee vai recusar nota assim a partir de 18/01/2027: no Bling, ele tem que ser 2 (internet)' });
   /* o serviço acabou de subir: o 1º ciclo ainda não teve tempo */
   if (agora - noArDesde >= LIMITES.semCiclo && !(u && idade(u.em) < LIMITES.semCiclo)) alertas.push({ tipo: 'sem_ciclo', texto: u ? 'o ciclo não roda desde ' + hora(u.em) : 'o ciclo ainda não rodou nenhuma vez' });
   if (u && u.adiados && idade(e.adiando_desde) >= LIMITES.adiando) alertas.push({ tipo: 'adiados', texto: 'desde ' + hora(e.adiando_desde) + ' o ciclo não dá conta de todos: ' + u.adiados + ' pedido(s) ficaram pro próximo (' + String(u.motivo_adiados || '').slice(0, 160) + ')' });
