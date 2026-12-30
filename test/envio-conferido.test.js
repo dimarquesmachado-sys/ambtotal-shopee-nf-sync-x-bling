@@ -20,7 +20,7 @@ const esperaReal = global.setTimeout; global.setTimeout = (fn, ms, ...a) => espe
 const CNPJ = '12345678000199', OUTRO = '99888777000166';
 const chaveDe = (n, cnpj) => ('35' + '2612' + (cnpj || CNPJ) + '55' + '001' + String(n).padStart(9, '0') + '1' + '12345678').padEnd(44, '0');
 const xmlDe = (n, o) => { const x = Object.assign({ chave: chaveDe(n), nNF: n, serie: 1, emit: CNPJ, prot: chaveDe(n), cStat: 100 }, o || {});
-  return '<?xml version="1.0" encoding="UTF-8"?>\n<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe"><NFe><infNFe versao="4.00" Id="NFe' + x.chave + '"><ide><serie>' + x.serie + '</serie><nNF>' + x.nNF + '</nNF></ide><emit><CNPJ>' + x.emit + '</CNPJ><xNome>LOJA &amp; CIA</xNome></emit><det nItem="1"><prod><xProd>Copo</xProd></prod></det></infNFe><Signature/></NFe>'
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe"><NFe><infNFe versao="4.00" Id="NFe' + x.chave + '"><ide><serie>' + x.serie + '</serie><nNF>' + x.nNF + '</nNF>' + (x.ind == null ? '' : '<indPres>' + x.ind + '</indPres>') + '</ide><emit><CNPJ>' + x.emit + '</CNPJ><xNome>LOJA &amp; CIA</xNome></emit><det nItem="1"><prod><xProd>Copo</xProd></prod></det></infNFe><Signature/></NFe>'
     + (x.prot ? '<protNFe versao="4.00"><infProt><chNFe>' + x.prot + '</chNFe><cStat>' + x.cStat + '</cStat></infProt></protNFe>' : '') + '</nfeProc>'; };
 
 /* o mundo falso */
@@ -69,6 +69,22 @@ const JA = { error: 'order.invoice_error', message: 'The invoice has already bee
   /* ═══ o caminho de sempre ═══ */
   let r = await rodar();
   assert.deepStrictEqual([r.status, escritas(), r.chave, conf.notaQueEnviamos('amb', 'SN1')], ['sucesso', [1, 1], chaveDe(10), chaveDe(10)], 'pedido nosso, XML certo: sobe, organiza, e guarda qual nota subiu — ' + JSON.stringify(r));
+
+  /* ═══ 29/12/2026 — o indicador de presença (a Shopee recusa a partir de 18/01/2027) ═══ */
+  assert.deepStrictEqual([null, undefined, '', ' ', '2', '9', 2, '0', '1', '3', '4', '5'].map(conf.presencaErrada), [false, false, false, false, false, false, false, true, true, true, true, true]);
+  { const E = require('../modules/estado-do-ciclo'), INDPRES = { error: 'error_param', message: 'Wrong parameters, detail: Invalid Buyer Presence (indPres). Shopee sales are online, non-presential transactions — please correct the NF-e in your own issuer/ERP/fiscal provider and upload it again.', warning: null };
+    const ciclo = async (o) => { zerar(o); logs.length = 0; passouUmaHora(); const x = (await engine.cicloTodasLojas({})).lojas.amb; return [x.detalhes.map((d) => d.status).join(), escritas().join(), E.resumo(loja).alertas.filter((a) => a.tipo !== 'login').map((a) => a.texto).join(' | ')]; };
+    const passa = (h) => { const f = path.join(dir, 'amb', 'estado-ciclo.json'); fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, (d) => new Date(Date.parse(d) - h * 36e5).toISOString())); };
+    for (const ind of [null, 2, 9, '']) assert.deepStrictEqual(await ciclo({ xml: xmlDe(10, { ind }) }), ['sucesso', '1,1', ''], 'a nota certa, ou sem o campo: ' + ind);
+    const aviso = 'a nota 10 (pedido SN1) saiu do Bling como venda presencial (indicador de presença 1). A Shopee vai recusar nota assim a partir de 18/01/2027: no Bling, ele tem que ser 2 (internet)';
+    assert.deepStrictEqual(await ciclo({ xml: xmlDe(10, { ind: 1 }) }), ['sucesso', '1,1', aviso], 'antes da data: a nota sobe como sempre, e o dono fica sabendo');
+    assert.strictEqual((await ciclo({ xml: xmlDe(10, { ind: 2 }) }))[2], aviso, 'uma certa depois não apaga o aviso do dia'); passa(25); assert.strictEqual((await ciclo({ xml: xmlDe(10, { ind: 2 }) }))[2], '', 'um dia sem outra assim: sai');
+    /* depois da data: quem recusa é a Shopee */
+    assert.deepStrictEqual(await ciclo({ xml: xmlDe(10, { ind: 1 }), upload: INDPRES }), ['nf_presenca_recusada', '1,0', ''], 'recusada: o envio não é organizado'); assert.ok(!logs.some((l) => l.status === 'sucesso'));
+    passa(1); assert.strictEqual((await ciclo({ xml: xmlDe(10, { ind: 1 }), upload: INDPRES }))[2], 'o pedido SN1 não vai andar sozinho: a Shopee recusou a nota porque ela diz que a venda foi presencial. No Bling, o indicador de presença tem que ser 2 (internet): corrigir e emitir outra nota');
+    assert.deepStrictEqual(await ciclo({ xml: xmlDe(10, { ind: 2 }) }), ['sucesso', '1,1', ''], 'nota trocada: anda, e o aviso sai');
+    /* o endereço do comprador não é pedido: ninguém aqui usa */
+    zerar(); await require('../modules/shopee-api').buscarDetalhesPedidos(loja, ['SN1']); assert.deepStrictEqual(M.chamadas, ['get_order_detail?invoice_data,item_list,shipping_carrier']); semProva(); }
 
   /* ═══ A256 — quem envia vem antes ═══ */
   for (const ped of [{ fulfillment_flag: 'fulfilled_by_shopee' }, { shipping_carrier: 'Full Shopee' }, { fulfillment_flag: 'fulfilled_by_local_seller', package_list: [{}, { fulfillment_flag: 'fulfilled_by_shopee' }] }]) {

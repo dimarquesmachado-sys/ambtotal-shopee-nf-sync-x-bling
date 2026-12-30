@@ -9,7 +9,9 @@ O dono recebe os informes da Shopee por e-mail e traz pra conversa. Cada um entr
 | Etiqueta por link, arquivos acima de 16 MB (16/10/2026) | sem prazo | Não | Nada: baixamos uma etiqueta por vez |
 | Cancelamento parcial, canal Turbo (22/10/2026) | 28/09/2026 | Um acerto | A peça cancelada por falta de estoque não é devolução |
 | Valor da NF-e conferido pela Shopee | 06/01/2027 | **Sim** | `docs/shopee-valor-da-nota-2027.md` |
-| CNPJ de quem baixa a nota do Full | 11/01/2027 | **Sim** | `docs/shopee-fbs-mudancas-30-10-2026.md` |
+| Notas do Full: CNPJ obrigatório, inutilizadas, tipos 8 a 13, nome do arquivo (16/09, 07/11 e 25/11/2026) | era 30/10, 30/11 e 14/12; hoje 11/01/2027 | **Sim**, só o CNPJ | Pronto: `docs/shopee-fbs-mudancas-30-10-2026.md` |
+| Indicador de presença na nota, `indPres` (24 e 26/11/2026) | 18/01/2027 (era 14/12) | Depende do Bling | O motor avisa antes da data (abaixo) |
+| Declaração de acesso a dado do comprador, no lugar da lista de IPs (19/10/2026) | 23/10/2026 | O dono confere no console | Não usamos: deixar **desligado** (abaixo) |
 
 ## A lista atrasada no pico
 
@@ -42,3 +44,19 @@ O vendedor pode cancelar só o item que faltou no estoque; o resto do pedido seg
 
 - Devoluções: o pedido que segue com uma peça cancelada (`cancelled_qty`) não é retorno. Só conta o que voltou (`returned_qty`).
 - Margem: a tarifa já é dividida só pelo que seguiu (`active_qty`), no Mover, `lib/shopee-escrow.js`.
+
+## Indicador de presença da nota (`indPres`), a partir de 18/01/2027
+
+A nota que a gente manda pela API é recusada se o campo disser outra coisa que não 2 (internet) ou 9 (a distância, outros meios). Sem o campo, passa. Quem preenche é o Bling.
+
+- O motor lê o campo em toda nota que baixa do Bling. Saiu diferente, o admin já vê agora: "a nota X saiu do Bling como venda presencial…". A nota segue sendo enviada: quem recusa é a Shopee, e a data já mudou uma vez.
+- Se ela recusar, o pedido fica parado com o motivo em português (`nf_presenca_recusada`) e o envio não é organizado. Volta a andar sozinho quando a nota do pedido no Bling for outra, certa.
+- Sem aviso nenhum na tela, as notas estão saindo certas.
+
+## Dado do comprador (PII Necessity Declaration)
+
+No console da Shopee (App List → o app → Go Live), a pergunta "Does this App require buyer PII access?" fica em **OFF** pros nossos apps. Ligada, só os IPs declarados acessam a API, e o endereço de saída do Render é
+dividido e pode mudar: a integração pararia. Nada nosso precisa do dado do comprador sem máscara: a nota sai do Bling, que tem o app dele.
+
+- O serviço não pede mais o endereço do comprador (`recipient_address`): pedia por hábito, ninguém usava, e a rota de conferência `margem-pedidos?raw=1` o devolvia.
+- O único dado do comprador que lemos é o apelido (`buyer_username`), pra mostrar na venda do dia até o Bling importar. Se vier com asteriscos, não muda nada.

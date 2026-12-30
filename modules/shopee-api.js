@@ -398,7 +398,7 @@ async function situacaoDosPedidos(loja, sns) {
   return m;
 }
 
-async function buscarDetalhesPedidos(loja, orderSnList, campos = 'invoice_data,item_list,shipping_carrier,recipient_address') {
+async function buscarDetalhesPedidos(loja, orderSnList, campos = 'invoice_data,item_list,shipping_carrier') {
   if (orderSnList.length === 0) return [];
   if (orderSnList.length > 50) orderSnList = orderSnList.slice(0, 50);
 

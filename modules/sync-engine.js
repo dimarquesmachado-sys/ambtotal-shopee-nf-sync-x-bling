@@ -99,7 +99,9 @@ async function prepararNota(loja, orderSn, opts = {}) {
     validaEm = Date.now() + VALIDACAO_MS;   // a Shopee processa a NF antes de liberar o envio (validacao SERPRO)
   } catch (e) {
     // "ja tem nota" nao e falha — mas TAMBEM NAO E PROVA de que a nota de la e a certa (28/12, Codex A257): confere qual e
-    if (conf.lerRecusaDaNota(e) !== 'ja_tem') throw e; // erro real no upload, aborta
+    const recusa = conf.lerRecusaDaNota(e);
+    if (recusa === 'presenca') return { order_sn: orderSn, loja: loja.key, pedido_bling_id: pedidoBling.id, nfe_id: nfeId, chave: nfData.chave, status: 'nf_presenca_recusada', detalhe: 'NF ' + nfData.numero + ' com indPres ' + nfData.presenca };
+    if (recusa !== 'ja_tem') throw e; // erro real no upload, aborta
     const c = await qualNotaEstaLa(loja, orderSn, nfData);
     if (c.tipo === 'diverge') {
       console.warn(`[sync-engine][${loja.key}] ${orderSn}: ${c.motivo} — envio NAO organizado`);
@@ -346,6 +348,8 @@ async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS }
   /* 28/12 (Codex A256): quem envia cada pedido, em lote, antes de mexer em qualquer um */
   const logistica = typeof shopee.logisticaDosPedidos === 'function' ? await shopee.logisticaDosPedidos(loja, listaPedidos.map(p => p.order_sn)) : null;
 
+  /* (29/12) as notas que dizem venda presencial: pro estado, que avisa antes de a Shopee começar a recusar */
+  const presenciais = []; Object.defineProperty(resultado, 'presenciais', { value: presenciais, enumerable: false });
   /* o resultado de um pedido, no resumo e no registro */
   let pausa = null;
   const tentar = async (orderSn, fn) => {
@@ -395,6 +399,7 @@ async function cicloDaLista(loja, { dryRun = false, orcamentoMs = ORCAMENTO_MS }
     }
     await tentar(orderSn, async () => {
       const a = await prepararNota(loja, orderSn, { acharNaJanela, logistica });
+      if (a.nfData && conf.presencaErrada(a.nfData.presenca)) presenciais.push({ order_sn: orderSn, nf: a.nfData.numero, valor: a.nfData.presenca });
       if (a.status) return a;
       if (a.validaEm > Date.now()) { validando.push(Object.assign({ orderSn }, a)); validando.sort((x, y) => x.validaEm - y.validaEm); return null; }
       return organizarEnvio(loja, orderSn, a);

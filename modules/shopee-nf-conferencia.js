@@ -34,7 +34,7 @@ function estruturaDoXml(texto) {
 const bloco = (x, tag) => { const m = new RegExp('<(?:\\w+:)?' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:\\w+:)?' + tag + '>').exec(x); return m ? m[1] : null; };
 const valor = (x, tag) => { const b = x == null ? null : bloco(x, tag); return b == null ? null : b.trim(); };
 /* o XML baixado × o cadastro da NF no Bling (`chave`, `numero`, `serie`) e o CNPJ da loja, quando se sabe.
-   → { ok: true, chave, semProtocolo } | { ok: false, motivo, cortado } */
+   → { ok: true, chave, semProtocolo, presenca } | { ok: false, motivo, cortado } */
 function conferirXmlDaNf(xml, { chave, numero, serie, cnpjLoja } = {}) {
   const nao = (motivo, cortado) => ({ ok: false, motivo, cortado: !!cortado });
   const e = estruturaDoXml(xml);
@@ -59,14 +59,18 @@ function conferirXmlDaNf(xml, { chave, numero, serie, cnpjLoja } = {}) {
     if (ch && ch !== doXml) return nao('o protocolo da SEFAZ é de outra nota');
     if (st !== '100' && st !== '150') return nao('a SEFAZ não autorizou esta nota (situação ' + (st || '?') + ')');
   }
-  return { ok: true, chave: doXml, semProtocolo: prot == null };
+  return { ok: true, chave: doXml, semProtocolo: prot == null, presenca: valor(ide, 'indPres') || null };
 }
+/* 29/12/2026 — O INDICADOR DE PRESENÇA (avisos da Shopee de 24 e 26/11): a partir de 18/01/2027 ela recusa a nota com indPres diferente de 2 (internet) ou 9 (a distância, outros meios);
+   a nota sem o campo passa. Já adiou uma vez, então quem recusa é ela: aqui a nota segue, e o dono fica sabendo antes da data */
+const presencaErrada = (v) => v != null && !['', '2', '9'].includes(String(v).trim());
 
 /* ═══ A257 — "JÁ TEM NOTA": É A NOTA CERTA? ═══ */
-/* a recusa da Shopee ao receber a NF. → 'ja_tem' (já tem nota, ou o envio já foi organizado e ela não troca mais) | null (outra falha) */
+/* a recusa da Shopee ao receber a NF. → 'presenca' (o indicador de presença, acima) | 'ja_tem' (já tem nota, ou o envio já foi organizado e ela não troca mais) | null (outra falha) */
 function lerRecusaDaNota(e) {
   const r = (e && e.recusa) || null;
   const t = r ? String(r.error || '') + ' ' + String(r.message || '') : String((e && e.message) || '');
+  if (/indpres|buyer presence/i.test(t)) return 'presenca';
   return /already|duplicat|arranged/i.test(t) ? 'ja_tem' : null;
 }
 /* a nota que a Shopee tem no pedido (invoice_data) × a NF autorizada. → 'confere' | 'diverge' | 'sem_nota' (a Shopee não disse qual é) */
@@ -103,4 +107,4 @@ function quemEnvia(d) {
   return { full: marcas.some((t) => t.includes('fulfilled_by_shopee') || t.startsWith('full')), motivo: [...new Set(marcas)].join(' | ') };
 }
 
-module.exports = { estruturaDoXml, conferirXmlDaNf, lerRecusaDaNota, compararNota, anotarNotaEnviada, notaQueEnviamos, quandoEnviamos, quemEnvia };
+module.exports = { estruturaDoXml, conferirXmlDaNf, presencaErrada, lerRecusaDaNota, compararNota, anotarNotaEnviada, notaQueEnviamos, quandoEnviamos, quemEnvia };

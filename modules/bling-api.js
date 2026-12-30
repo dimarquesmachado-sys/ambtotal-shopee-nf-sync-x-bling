@@ -375,7 +375,8 @@ async function baixarXmlAutorizado(loja, nfeId) {
     serie: nf.serie,
     xmlConteudo: xmlConteudo,
     situacao: nf.situacao,
-    dataEmissao: nf.dataEmissao
+    dataEmissao: nf.dataEmissao,
+    presenca: cf.presenca
   };
 }
 
