@@ -123,7 +123,7 @@ async function fetchShopeeComRetry(url, opcoes = {}, maxTentativas = 4, modo = {
 // TOKEN MANAGEMENT (por loja) — a renovação mora em login-da-loja.js
 // =============================================================================
 
-const login = require('./login-da-loja');
+const login = require('./login-da-loja'), listaAtrasada = require('./shopee-lista-atrasada');
 function ensureDir(file) {
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -247,7 +247,8 @@ async function shopeeApiCall(loja, apiPath, method = 'GET', body = null, extraQu
      · resposta sem a lista, ou HTTP de erro sem o erro da Shopee no corpo (antes: lista vazia = "nenhum cancelado") —
        com `opts.tolerante` a fatia que falhou vira trecho incompleto e as outras seguem (o chamador aproveita o que veio);
        sem ele, o erro sobe como sempre (o cron de NF/envio quer saber).
-   `opts.ini`/`opts.fim` (epoch s): refazer SÓ um trecho, em vez dos `diasAtras`. */
+   `opts.ini`/`opts.fim` (epoch s): refazer SÓ um trecho, em vez dos `diasAtras`.
+   29/12/2026: a lista que a Shopee diz estar atrasada (no pico das campanhas — shopee-lista-atrasada.js) vale pelo que trouxe, e a fatia fica incompleta. */
 async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {}) {
   const porAtualizacao = opts.porAtualizacao === true || (opts.porAtualizacao !== false && String(orderStatus).toUpperCase() === 'CANCELLED');
   const fim0 = Number(opts.fim) > 0 ? Math.floor(Number(opts.fim)) : Math.floor(Date.now() / 1000);
@@ -265,6 +266,7 @@ async function listarPedidosPorStatus(loja, orderStatus, diasAtras = 7, opts = {
       let lote;
       try { lote = opts.pedirPagina ? await opts.pedirPagina(de, ate, cursor) : await _listarPedidosBruto(loja, orderStatus, de, ate, cursor, porAtualizacao); }   /* (28/12, A269) o indice de rastreio pede por outra porta */
       catch (e) { if (!opts.tolerante) throw e; fatia('falhou: ' + String((e && e.message) || e).slice(0, 120)); break; }
+      if (lote.atrasada && !(truncadas.length && truncadas[truncadas.length - 1].ini === de)) { fatia(listaAtrasada.MOTIVO); todos.atrasada = true; }
       for (const p of (lote.lista || [])) {
         const sn = typeof p === 'string' ? p : (p && p.order_sn);
         if (sn && !vistos.has(sn)) { vistos.add(sn); todos.push(p); }
@@ -315,9 +317,11 @@ async function _listarPedidosBruto(loja, orderStatus, timeFrom, timeTo, cursor, 
   /* 17/12 (A266): HTTP de erro sem o erro no corpo (503 com `{}`) e resposta sem a lista NÃO são "nenhum pedido" */
   const stL = Number(response.status) || 200;
   if (stL < 200 || stL > 299) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) HTTP ${stL} sem resposta`);
-  if (!data.response || !Array.isArray(data.response.order_list)) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) sem a lista na resposta`);
+  const atrasada = !!listaAtrasada.aviso(data);   /* (no pico pode vir SÓ o aviso, sem lista nenhuma) */
+  if (!atrasada && (!data.response || !Array.isArray(data.response.order_list))) throw new Error(`[${loja.key}] Shopee get_order_list (${orderStatus}) sem a lista na resposta`);
   return {
-    lista: data.response?.order_list || [],
+    atrasada,
+    lista: Array.isArray(data.response?.order_list) ? data.response.order_list : [],
     more: !!data.response?.more,
     cursor: data.response?.next_cursor || '',
   };
@@ -339,8 +343,34 @@ async function listarPedidosPendentesNf(loja, diasAtras = 7) {
 }
 
 // Pedidos prontos pra enviar (ja tem NF, podem precisar organizar envio/coleta)
+/* 29/12/2026: a lista atrasada do pico é completada pela consulta que a Shopee indica (get_shipment_list: todos os prontos pra envio, sem filtro de data). Com ela lida
+   inteira, a lista está em dia; se ela falhar, fica o que veio, dito como incompleto */
 async function listarPedidosReadyToShip(loja, diasAtras = 7) {
-  return _listarDoMotor(loja, 'READY_TO_SHIP', diasAtras);
+  const lista = await _listarDoMotor(loja, 'READY_TO_SHIP', diasAtras);
+  if (!lista.atrasada) return lista;
+  try {
+    const emDia = await _prontosPraEnvio(loja), vistos = new Set(lista.map((p) => p.order_sn)), novos = emDia.filter((p) => !vistos.has(p.order_sn));
+    console.warn(`[shopee-api][${loja.key}] ${listaAtrasada.MOTIVO}: +${novos.length} pronto(s) pelo get_shipment_list`);
+    return lista.slice().concat(novos);
+  } catch (e) {
+    console.warn(`[shopee-api][${loja.key}] ${listaAtrasada.MOTIVO}, e o get_shipment_list falhou: ${String(e.message || e).slice(0, 160)}`);
+    return lista;
+  }
+}
+/* todos os pedidos prontos pra envio → [{ order_sn }]. Pela metade não serve: sobe o erro */
+async function _prontosPraEnvio(loja) {
+  const sns = new Set(), cursores = new Set();
+  for (let cursor = '', pg = 0; ; pg++) {
+    if (pg === 50) throw new Error('get_shipment_list passou de 50 paginas');
+    const { ok, data } = await shopeeApiCall(loja, '/api/v2/order/get_shipment_list', 'GET', null, 'page_size=100' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+    const r = ok && data && data.response;
+    if (!r || !Array.isArray(r.order_list)) throw new Error('get_shipment_list: ' + String((data && (data.error || data.message)) || 'sem a lista na resposta').slice(0, 160));
+    for (const p of r.order_list) if (p && p.order_sn) sns.add(String(p.order_sn));
+    if (!r.more) return [...sns].map((order_sn) => ({ order_sn }));
+    cursor = r.next_cursor || '';
+    if (!cursor || cursores.has(cursor)) throw new Error('get_shipment_list: tem mais, sem dizer onde');
+    cursores.add(cursor);
+  }
 }
 
 /* o volume já foi organizado? A Shopee marca `is_shipment_arranged`, ou o estado dele já passou da organização (coletado, entregue…) */
