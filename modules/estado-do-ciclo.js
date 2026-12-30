@@ -27,7 +27,7 @@ const ESPERA_PESSOA = {
 };
 const MIN = 60000, H = 60 * MIN;
 const LIMITES = { lista: 30 * MIN, adiando: H, semCiclo: 40 * MIN, pessoa: 15 * MIN, erro: 2 * H, parado: 48 * H };
-const QUEBROU = 'o ciclo parou no meio: ';
+const QUEBROU = 'o ciclo parou no meio: ', ATRASADA = new RegExp(require('./shopee-lista-atrasada').MOTIVO);
 const arquivoDe = (lojaKey) => path.join(DATA_DIR, String(lojaKey), 'estado-ciclo.json');
 function ler(lojaKey) { try { const j = JSON.parse(fs.readFileSync(arquivoDe(lojaKey), 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; } catch (e) { return {}; } }
 
@@ -72,7 +72,10 @@ function resumo(loja, { agora = Date.now(), noArDesde = 0 } = {}) {
   const lista = Object.entries(e.pendentes || {}).map(([order_sn, p]) => Object.assign({ order_sn, horas: Math.round(idade(p.desde) / H * 10) / 10 }, p)).sort((a, b) => (a.desde < b.desde ? -1 : 1));
   for (const a of login.alertas(loja.key)) alertas.push({ tipo: 'login', texto: a.texto + ' (desde ' + hora(a.desde) + ')' });
   const u = e.ultimo || null, falha = u && u.listas ? u.listas.aguardando_nf || u.listas.prontos : null;
-  if (falha && idade(e.lista_falha_desde) >= LIMITES.lista) {
+  if (falha && idade(e.lista_falha_desde) >= LIMITES.lista && ATRASADA.test(falha) && ![u.listas.aguardando_nf, u.listas.prontos].some((x) => x && !ATRASADA.test(x))) {
+    /* 29/12/2026: não é falha de leitura — é a Shopee no pico (shopee-lista-atrasada.js). O que veio foi feito; o que ela ainda não listou entra quando ela listar */
+    alertas.push({ tipo: 'lista_atrasada', texto: 'a Shopee está atrasando a lista de pedidos desde ' + hora(e.lista_falha_desde) + ' (pico de campanha): a nota e o envio de pedido novo podem demorar, e entram sozinhos quando ela atualizar' });
+  } else if (falha && idade(e.lista_falha_desde) >= LIMITES.lista) {
     const qual = u.listas.aguardando_nf && u.listas.prontos ? 'os pedidos' : u.listas.prontos ? 'os pedidos prontos pra envio' : 'os pedidos que esperam a nota';
     alertas.push({ tipo: 'lista', texto: String(falha).startsWith(QUEBROU) ? falha + ' (desde ' + hora(e.lista_falha_desde) + ')' : 'não consigo ler ' + qual + ' na Shopee desde ' + hora(e.lista_falha_desde) + ' (' + String(falha).slice(0, 160) + ')' });
   }

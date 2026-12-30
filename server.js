@@ -15,6 +15,7 @@ const fetch = require('node-fetch');
 
 const tokenManager = require('./modules/token-manager');
 const shopee = require('./modules/shopee-api');
+const listaAtrasada = require('./modules/shopee-lista-atrasada');
 const engine = require('./modules/sync-engine');
 const bling = require('./modules/bling-api');
 
@@ -1066,7 +1067,7 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
     const sns = [];
     const cursoresVistos = new Set();
     let cursorD = '';
-    let erroLista = null, truncado = false;
+    let erroLista = null, truncado = false, atrasada = false;
     for (let pg = 0; pg < 20; pg++) {
       const rl = await shopee.shopeeApiCall(req.loja, '/api/v2/order/get_order_list', 'GET', null,
         `time_range_field=create_time&time_from=${iniD}&time_to=${agoraD}&page_size=100${cursorD ? `&cursor=${encodeURIComponent(cursorD)}` : ''}`);
@@ -1074,7 +1075,11 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
         erroLista = String((rl.data && (rl.data.error || rl.data.message)) || rl.erro || 'get_order_list falhou').slice(0, 160);
         break;
       }
-      for (const o of (rl.data?.response?.order_list || [])) if (o && o.order_sn) sns.push(o.order_sn);
+      /* 29/12/2026: no pico a Shopee manda a lista atrasada, ou SÓ o aviso (modules/shopee-lista-atrasada.js) — vazio assim não é "nenhuma venda" */
+      if (listaAtrasada.aviso(rl.data)) atrasada = true;
+      const listaD = rl.data?.response?.order_list;
+      if (!Array.isArray(listaD)) { erroLista = atrasada ? listaAtrasada.MOTIVO : 'a Shopee respondeu sem a lista de pedidos'; break; }
+      for (const o of listaD) if (o && o.order_sn) sns.push(o.order_sn);
       if (!rl.data?.response?.more) break;
       cursorD = rl.data?.response?.next_cursor || '';
       if (!cursorD || cursoresVistos.has(cursorD)) { truncado = true; break; }   /* (A265) mais páginas sem como chegar nelas */
@@ -1082,6 +1087,7 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
       if (pg === 19 && rl.data?.response?.more) truncado = true;
       await new Promise(s => setTimeout(s, 250));
     }
+    if (atrasada && !erroLista) erroLista = listaAtrasada.MOTIVO;
     if (erroLista && !sns.length) {
       return res.status(502).json({ ok: false, erro: 'Shopee recusou a listagem: ' + erroLista, loja: req.loja.key });
     }
@@ -1268,8 +1274,11 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
     // itens cancelados/devolvidos), devolve no MESMO formato da lista de
     // devolucoes - o Devoluces trata igual.
     const montarDevolucaoDePedido = (ped) => {
-      const cancelados = (ped.item_list || []).filter(i => (i.cancelled_qty || 0) > 0 || (i.returned_qty || 0) > 0);
-      const ehRetorno = ped.order_status === 'CANCELLED' || cancelados.length > 0;
+      /* 29/12/2026 (aviso da Shopee de 22/10: cancelamento parcial, canal Turbo): no pedido que SEGUE, `cancelled_qty` e a peca que faltou no estoque e
+         nunca saiu daqui — nao e retorno. Nele so volta o `returned_qty`; o pedido CANCELADO inteiro (o insucesso) segue como era. */
+      const cancelouTudo = ped.order_status === 'CANCELLED';
+      const cancelados = (ped.item_list || []).filter(i => (cancelouTudo && (i.cancelled_qty || 0) > 0) || (i.returned_qty || 0) > 0);
+      const ehRetorno = cancelouTudo || cancelados.length > 0;
       if (!ehRetorno) return null;
       const itensBase = cancelados.length > 0 ? cancelados : (ped.item_list || []);
       return {
@@ -1284,7 +1293,7 @@ app.get('/:loja/interno/devolucoes', resolverLoja, async (req, res) => {
           nome: i.item_name || null,
           sku: i.model_sku || i.item_sku || null,   // (28/12, Codex A274) a variacao vendida; o cadastro pai so se nao vier
           sku_pai: i.item_sku || null,
-          qtd: i.cancelled_qty || i.returned_qty || i.model_quantity_purchased || 1,
+          qtd: (cancelouTudo && i.cancelled_qty) || i.returned_qty || i.model_quantity_purchased || 1,
         })),
       };
     };

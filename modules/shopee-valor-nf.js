@@ -8,7 +8,7 @@
      conferir(pedido) → { order_sn, dia, situacao, nota, valor_nota, esperado, diferenca, bate_com, partes } | null (não é pra conferir: cancelado, sem pagar)
         situacao: 'igual' | 'diferente' | 'sem_nota' (a Shopee não tem nota nele) | 'sem_esperado' (a Shopee não disse o valor) | 'full' (a nota é da Shopee)
      rodar(loja, { dias, agora }) → { ok, loja, dias, resumo, pedidos, parcial, motivos }                                                                                                    */
-const shopee = require('./shopee-api');
+const shopee = require('./shopee-api'), listaAtrasada = require('./shopee-lista-atrasada');
 const { quemEnvia } = require('./shopee-nf-conferencia');
 
 const JANELA = 15 * 86400;   /* o maior intervalo que o get_order_list aceita */
@@ -72,7 +72,9 @@ async function listar(loja, de, ate, motivos) {
   for (let pg = 0; ; pg++) {
     if (pg === 40) { motivos.push('mais pedidos do que cabe numa conferência'); break; }
     const r = await shopee.shopeeApiCall(loja, '/api/v2/order/get_order_list', 'GET', null, 'time_range_field=create_time&time_from=' + de + '&time_to=' + ate + '&page_size=100' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
-    const x = r.ok && r.data && r.data.response; if (!x || !Array.isArray(x.order_list)) throw new Error('a Shopee recusou a lista de pedidos: ' + recusa(r));
+    const x = r.ok && r.data && r.data.response, velha = r.ok && listaAtrasada.aviso(r.data); if (velha && !motivos.includes(listaAtrasada.MOTIVO)) motivos.push(listaAtrasada.MOTIVO);
+    if (velha && !(x && Array.isArray(x.order_list))) break;   /* (só o aviso, sem lista) */
+    if (!x || !Array.isArray(x.order_list)) throw new Error('a Shopee recusou a lista de pedidos: ' + recusa(r));
     for (const o of x.order_list) if (o && o.order_sn) sns.push(String(o.order_sn));
     if (!x.more) break; cursor = x.next_cursor || ''; if (!cursor || vistos.has(cursor)) { motivos.push('a Shopee disse que havia mais pedidos e não deu como chegar neles'); break; } vistos.add(cursor);
   }

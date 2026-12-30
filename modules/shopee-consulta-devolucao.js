@@ -14,7 +14,7 @@
    Shopee usar pra "não existe") vale como ausência conferida; e no rastreio de UM pedido, só erro com cara de acesso
    (token, permissão, limite, servidor) marca o índice como incompleto — os outros ficam CONTADOS por código em
    `sem_rastreio_por_erro`, pra gente ver os códigos de verdade e ajustar. */
-const shopee = require('./shopee-api');
+const shopee = require('./shopee-api'), listaAtrasada = require('./shopee-lista-atrasada');
 
 function erroDaShopee(data) {
   if (!data || typeof data !== 'object') return 'resposta que nao da pra ler';
@@ -176,7 +176,8 @@ async function construirIndiceTracking(loja, diasIdx = 60) {
       `time_range_field=update_time&time_from=${de}&time_to=${ate}&page_size=100&order_status=CANCELLED${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
     if (!rl.ok) throw new Error(erroDaShopee(rl.data));
     if (!Array.isArray(rl.data?.response?.order_list)) throw new Error('resposta sem a lista');
-    return { lista: rl.data.response.order_list, more: !!rl.data.response.more, cursor: rl.data.response.next_cursor || '' };
+    /* (29/12) a lista atrasada do pico (shopee-lista-atrasada.js) so faz falta aqui quando vem vazia: o pacote que volta e de cancelamento de dias atras, nao de horas */
+    return { atrasada: !rl.data.response.order_list.length && !!listaAtrasada.aviso(rl.data), lista: rl.data.response.order_list, more: !!rl.data.response.more, cursor: rl.data.response.next_cursor || '' };
   } });
   for (const o of cancelados) detalhesPorSn[o.order_sn] = null;
   const cortados = cancelados.truncado || [];
