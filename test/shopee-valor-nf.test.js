@@ -1,5 +1,5 @@
 'use strict';
-/* 29/12/2026 — o valor da NF-e × o valor que a Shopee espera (modules/shopee-valor-nf.js), que ela confere a partir de 06/01/2027. O server.js no ar, com a Shopee falsa.
+/* 29/12/2026 — o valor da NF-e × o valor que a Shopee espera (modules/shopee-valor-nf.js), que ela confere a partir de 12/01/2027. O server.js no ar, com a Shopee falsa.
    Roda com: node test/shopee-valor-nf.test.js   (com --servir, deixa a tela no ar pra olhar) */
 const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path'), net = require('net'), http = require('http');
 const { spawn } = require('child_process');

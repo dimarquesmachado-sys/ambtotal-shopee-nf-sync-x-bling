@@ -8,7 +8,7 @@ O dono recebe os informes da Shopee por e-mail e traz pra conversa. Cada um entr
 | Canais Locker 90029 e 90031 (03/12/2026) | 26/01/2027 | Não agora | Conferir a 1ª venda (abaixo) |
 | Etiqueta por link, arquivos acima de 16 MB (16/10/2026) | sem prazo | Não | Nada: baixamos uma etiqueta por vez |
 | Cancelamento parcial, canal Turbo (22/10/2026) | 28/09/2026 | Um acerto | A peça cancelada por falta de estoque não é devolução |
-| Valor da NF-e conferido pela Shopee | 06/01/2027 | **Sim** | `docs/shopee-valor-da-nota-2027.md` |
+| Valor da NF-e conferido pela Shopee | 12/01/2027, aos poucos (era 01/01, depois 06/01) | **Sim** | `docs/shopee-valor-da-nota-2027.md` |
 | Notas do Full: CNPJ obrigatório, inutilizadas, tipos 8 a 13, nome do arquivo (16/09, 07/11 e 25/11/2026) | era 30/10, 30/11 e 14/12; hoje 11/01/2027 | **Sim**, só o CNPJ | Pronto: `docs/shopee-fbs-mudancas-30-10-2026.md` |
 | Indicador de presença na nota, `indPres` (24 e 26/11/2026) | 18/01/2027 (era 14/12) | Depende do Bling | O motor avisa antes da data (abaixo) |
 | Declaração de acesso a dado do comprador, no lugar da lista de IPs (19/10/2026) | 23/10/2026 | O dono confere no console | Não usamos: deixar **desligado** (abaixo) |

@@ -1,7 +1,10 @@
-# Shopee: o valor total da NF-e passa a ser conferido em 06/01/2027
+# Shopee: o valor total da NF-e passa a ser conferido em 12/01/2027
 
-**O aviso** (chegou em 29/12/2026; o anterior, 1664, dizia 01/01/2027): a Shopee compara o valor total da nota com o valor que ela espera, aos poucos, e "divergências significativas" podem bloquear o
+**O aviso** (30/12/2026; a data já foi 01/01, no 1664, e 06/01): a Shopee compara o valor total da nota com o valor que ela espera, aos poucos, e "divergências significativas" podem bloquear o
 pedido. Quanto é "significativa" ela não disse.
+
+**O valor esperado está com erro** (o mesmo aviso de 30/12): a Shopee achou "inconsistências" nos campos do `invoice_values`, sem dizer quais nem em que pedidos, e avisa quando corrigir. Até lá, a
+diferença que `/valor-nf` mostra pode ser dela: não mudar nada no Bling só por causa da tela. Quando ela corrigir, conferir de novo os pedidos dos últimos 45 dias (o valor vem na hora, da API).
 
 **A conta dela** (aviso 1664):
 

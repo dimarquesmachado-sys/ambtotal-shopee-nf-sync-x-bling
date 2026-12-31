@@ -1139,7 +1139,7 @@ app.get('/:loja/interno/pedidos-do-dia', resolverLoja, async (req, res) => {
   }
 });
 
-/* 29/12/2026 — O VALOR DA NOTA × O QUE A SHOPEE ESPERA (modules/shopee-valor-nf.js): ela começa a conferir em 06/01/2027. Só leitura, só a Shopee.
+/* 29/12/2026 — O VALOR DA NOTA × O QUE A SHOPEE ESPERA (modules/shopee-valor-nf.js): ela começa a conferir em 12/01/2027. Só leitura, só a Shopee.
    A tela das lojas: GET /valor-nf?k=ADMIN_KEY · os dados de uma: GET /:loja/interno/valor-nf?dias=15 */
 const valorNf = require('./modules/shopee-valor-nf');
 app.get('/:loja/interno/valor-nf', resolverLoja, async (req, res) => {
