@@ -1,0 +1,18 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Autorização do Bling</title>
+<style>body{font:15px/1.4 system-ui,Arial;max-width:460px;margin:0 auto;padding:16px 12px;color:#1d1d1f;background:#f5f5f7}h1{font-size:18px;margin:0 0 6px}p{margin:0 0 10px}button{font:inherit;font-weight:600;padding:7px 12px;border:0;border-radius:7px;background:#1a56c4;color:#fff;cursor:pointer}</style></head><body>
+<h1 id="t">Religando o Bling…</h1><p id="d"></p><button id="b" hidden>Copiar o endereço</button>
+<script>
+const $ = (id) => document.getElementById(id), diz = (t, d, botao) => { $('t').textContent = t; $('d').textContent = d; $('b').hidden = !botao; };
+const copiar = () => diz('Falta um passo', 'Copie o endereço desta página, volte na tela de religar o Bling e cole no campo 2 da loja. Ele vale 1 minuto.', true);
+$('b').onclick = async () => { try { await navigator.clipboard.writeText(location.href); $('b').textContent = 'Copiado'; } catch (e) { $('b').textContent = 'Copie lá de cima, na barra de endereço'; } };
+const q = new URLSearchParams(location.search);
+if (!q.get('code') && !q.get('error')) diz('Nada pra fazer aqui', 'Esta página só funciona depois de autorizar no Bling.');
+else if (!('BroadcastChannel' in window)) copiar();
+else {
+  const c = new BroadcastChannel('religar-bling'); let ouviu = false;
+  c.onmessage = (e) => { const m = e.data || {}; if (m.de !== 'tela' || m.state !== q.get('state')) return; ouviu = true;
+    if (m.fim) diz(m.ok ? '✅ Pronto' : '⚠️ Não religou', m.texto.replace(/\.$/, '') + '. Pode fechar esta página.'); };
+  c.postMessage({ de: 'volta', endereco: location.href, state: q.get('state') });
+  setTimeout(() => { if (!ouviu) copiar(); }, 1500);
+}
+</script></body></html>

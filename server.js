@@ -780,8 +780,7 @@ app.post('/:loja/setup-bling', resolverLoja, async (req, res) => {
 });
 
 /* 01/01/2027 — RELIGAR O BLING POR UMA TELA (modules/religar-bling.js): o login da Girassol e o da GOOD venceram no mesmo dia, e a volta era só por comando */
-const soAdminNoCabecalho = (req) => { const k = String(req.headers['x-admin-key'] || '').trim(); return !!ADMIN_KEY && (k === ADMIN_KEY || k.replace(/ /g, '+') === ADMIN_KEY); };
-require('./modules/religar-bling').rotas(app, { telaOk: adminOk, soAdmin: soAdminNoCabecalho, resolverLoja });
+require('./modules/religar-bling').rotas(app, { chave: () => ADMIN_KEY, resolverLoja });
 const _login = require('./modules/login-da-loja');
 async function exchangeShopeeCode(loja, code, shopId) {
   const partnerId = parseInt(loja.shopee.partnerId);

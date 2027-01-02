@@ -8,34 +8,62 @@ button,a.b{font:inherit;font-weight:600;display:inline-block;padding:7px 12px;bo
 </style></head><body>
 <h1>Religar o Bling das lojas da Shopee</h1>
 <p class="t">Faça uma loja por vez, no navegador em que o Bling <b>dela</b> já está aberto.</p>
+<form id="entrar" class="l" hidden><div class="p" style="margin:0"><b>Chave de admin</b><div class="c"><input id="chave" type="password" name="password" autocomplete="current-password" aria-label="Chave de admin"><button>Entrar</button></div>
+<p class="s">É a ADMIN_KEY do serviço da Shopee: Render → girassol-shopee-sync-organizar-envio → Environment.</p></div><p class="d ru" id="erro" role="alert"></p></form>
 <div id="lojas"></div>
 <script>
-const LOJAS = /*LOJAS*/[], K = new URLSearchParams(location.search).get('k') || '', esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+let K = '';
+/* o número desta aba: só a autorização que saiu daqui volta sozinha (um link de fora, com o código de outra conta, não entra) */
+const MEU = [...crypto.getRandomValues(new Uint8Array(12))].map((n) => n.toString(16).padStart(2, '0')).join(''), esperando = new Set(), canal = 'BroadcastChannel' in window ? new BroadcastChannel('religar-bling') : null;
+const $ = (id) => document.getElementById(id), esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
 const quando = (d) => new Date(d).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-const SIT = { ok: ['ok', '✅ ligado'], caiu: ['ru', '❌ desligado'], sem_login: ['ru', '❌ nunca foi ligado'] };
+const SIT = { ok: ['ok', '✅ ligado'], caiu: ['ru', '❌ desligado'], sem_login: ['ru', '❌ nunca foi ligado'], nao_sei: ['ru', '❔ não deu pra conferir agora'] };
 function passos(l) {
-  return '<div class="p"><b>1. Autorize no Bling</b><a class="b" target="_blank" rel="noopener noreferrer" href="' + esc(l.autorizar) + '">Abrir o Bling da ' + esc(l.nome) + '</a></div>' +
-    '<div class="p"><b>2. Cole aqui o endereço da página que abrir depois</b><div class="c"><input data-l="' + esc(l.key) + '" autocomplete="off" spellcheck="false" placeholder="https://…code=…" aria-label="Endereço da página da ' + esc(l.nome) + '"><button data-l="' + esc(l.key) + '">Religar</button></div>' +
-    '<p class="s">A página pode aparecer em branco ou com erro: é assim mesmo. Copie o endereço inteiro, lá de cima do navegador. Ele vale 1 minuto.</p></div>';
+  return '<div class="p"><b>1. Autorize no Bling</b><a class="b" target="_blank" rel="noopener noreferrer" data-autorizar="' + esc(l.key) + '" href="' + esc(l.autorizar + '.' + MEU) + '">Abrir o Bling da ' + esc(l.nome) + '</a></div>' +
+    '<div class="p"><b>2. Se não religar sozinho, cole o endereço da página que abriu</b><div class="c"><input data-l="' + esc(l.key) + '" autocomplete="off" spellcheck="false" placeholder="https://…code=…" aria-label="Endereço da página da ' + esc(l.nome) + '"><button data-l="' + esc(l.key) + '">Religar</button></div>' +
+    '<p class="s">A página pode dar erro (“Cannot GET”): é assim mesmo. Copie o endereço inteiro, lá de cima do navegador. Ele vale 1 minuto.</p></div>';
 }
 function card(l) {
-  const s = SIT[l.situacao] || SIT.caiu;
+  const s = SIT[l.situacao] || SIT.nao_sei;
   return '<section class="l" id="l-' + esc(l.key) + '"><h2>' + esc(l.nome) + ' <span class="' + s[0] + '">' + s[1] + (l.desde ? ' desde ' + quando(l.desde) : '') + '</span></h2>' +
-    (l.situacao === 'ok' ? '<details><summary>Autorizar de novo</summary>' + passos(l) + '</details>' : passos(l)) + '<p class="d" role="alert"></p></section>';
+    (l.situacao === 'ok' ? '<details><summary>Autorizar de novo</summary>' + passos(l) + '</details>' : passos(l)) + '<p class="d ru" role="alert">' + (l.situacao === 'nao_sei' ? esc(l.detalhe) : '') + '</p></section>';
 }
-document.getElementById('lojas').innerHTML = LOJAS.slice().sort((a, b) => (a.situacao === 'ok') - (b.situacao === 'ok')).map(card).join('');
+/* a chave fica só nesta página aberta: sai do endereço e não é guardada */
+async function entrar(k) {
+  const b = $('entrar').querySelector('button'), nao = (t) => { $('lojas').innerHTML = ''; $('entrar').hidden = false; $('erro').textContent = t; if (t) $('chave').select(); else $('chave').focus(); };
+  K = String(k || '').trim();
+  if (!K) return nao('');
+  if (!/^[\x20-\x7e]+$/.test(K)) return nao('⚠️ Essa chave tem letra com acento ou símbolo estranho: copie de novo, inteira.');
+  b.disabled = true; $('erro').textContent = ''; $('lojas').innerHTML = '<p class="t">Conferindo as lojas no Bling…</p>';
+  let j; try { const r = await fetch('/religar-bling/lojas', { headers: { 'X-Admin-Key': K } }); j = await r.json().catch(() => ({ ok: false, erro: 'o servidor respondeu ' + r.status })); } catch (e) { j = { ok: false, erro: 'sem resposta do servidor — tente de novo' }; }
+  b.disabled = false;
+  if (!j.ok) return nao('⚠️ ' + j.erro);
+  $('entrar').hidden = true;
+  $('lojas').innerHTML = j.lojas.slice().sort((a, b) => (a.situacao === 'ok') - (b.situacao === 'ok')).map(card).join('') || '<p class="t">Nenhuma loja configurada neste serviço.</p>';
+}
+$('entrar').addEventListener('submit', (e) => { e.preventDefault(); if (!$('chave').value.trim()) { $('erro').textContent = 'Digite a chave.'; return; } entrar($('chave').value); });
+{ const k = new URLSearchParams(location.search).get('k') || ''; if (location.search) history.replaceState(null, '', location.pathname); entrar(k); }
 let ocupado = false;
-async function religar(key) {
+async function religar(key, avisar) {
   if (ocupado) return;
   const sec = document.getElementById('l-' + key), campo = sec.querySelector('input'), b = sec.querySelector('button'), d = sec.querySelector('.d'), diz = (t, c) => { d.textContent = t; d.className = 'd ' + c; };
   if (!campo.value.trim()) { diz('Cole o endereço da página que abriu depois de autorizar.', 'ru'); campo.focus(); return; }
   ocupado = true; b.disabled = true; diz('Religando…', '');
   let j; try { const r = await fetch('/' + key + '/religar-bling', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': K }, body: JSON.stringify({ endereco: campo.value }) }); j = await r.json().catch(() => ({ ok: false, erro: 'o servidor respondeu ' + r.status })); } catch (e) { j = { ok: false, erro: 'sem resposta do servidor — veja a situação recarregando a página' }; }
   ocupado = false; b.disabled = false; campo.value = '';
+  if (avisar) avisar(!!j.ok, j.ok ? j.nome + ' religada.' : String(j.erro || ''));
   if (!j.ok) return diz('⚠️ ' + j.erro, 'ru');
   sec.querySelector('h2 span').className = 'ok'; sec.querySelector('h2 span').textContent = '✅ ligado';
   diz('✅ ' + j.nome + ' religada' + (j.conta ? ' na conta ' + j.conta : '') + '. Os pedidos parados saem sozinhos em até 10 minutos.' + (j.conta ? '' : ' O Bling não disse o nome da conta: confira se este navegador é o da ' + j.nome + '.'), 'ok');
 }
+document.addEventListener('click', (e) => { const a = e.target.closest('a[data-autorizar]'); if (a) esperando.add(a.dataset.autorizar); });
+if (canal) canal.onmessage = (e) => {
+  const m = e.data || {}, x = /^religar-([a-z0-9_-]+)\.([0-9a-f]{24})$/.exec(m.de === 'volta' ? String(m.state || '') : '');
+  if (!x || x[2] !== MEU || !esperando.has(x[1]) || ocupado) return;
+  esperando.delete(x[1]); canal.postMessage({ de: 'tela', state: m.state });
+  document.querySelector('#l-' + x[1] + ' input').value = m.endereco;
+  religar(x[1], (ok, texto) => canal.postMessage({ de: 'tela', state: m.state, fim: true, ok, texto }));
+};
 document.addEventListener('click', (e) => { const b = e.target.closest('button[data-l]'); if (b) religar(b.dataset.l); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('input[data-l]')) religar(e.target.dataset.l); });
 </script></body></html>

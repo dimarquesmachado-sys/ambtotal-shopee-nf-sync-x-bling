@@ -85,7 +85,7 @@ function criar(o) {
   };
 }
 
-module.exports = { criar };
+module.exports = { criar, criarFreio, ipDe };   /* (o freio das chaves erradas também serve a modules/religar-bling.js) */
 
 /* no express: app.all(<a rota da volta>, naFrente({ chave })) — quem diz que o endereço é o da volta é o próprio express (a barra no fim, maiúscula…), então não
    sobra jeito de chegar na rota sem passar aqui. ANTES do express.json/urlencoded (a peça lê o próprio formulário) */
