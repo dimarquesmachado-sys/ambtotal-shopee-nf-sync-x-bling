@@ -102,6 +102,7 @@ curl -X POST https://ambtotal-shopee-nf-sync.onrender.com/setup-bling \
 | GET | `/` | Info geral |
 | GET | `/health` | Ping |
 | GET | `/status` | Estado dos tokens |
+| GET | `/religar-bling` | A tela que religa o login do Bling de cada loja (botão + colar o endereço) |
 | POST | `/setup-bling` | Salva tokens Bling apos OAuth |
 | GET | `/oauth/callback-shopee` | Callback OAuth Shopee |
 | POST | `/setup-shopee` | Alternativa manual ao callback |

@@ -70,7 +70,8 @@ async function getValidBlingToken(loja) {
   return tokens.access_token;
 }
 
-async function setupBlingWithCode(loja, authCode) {
+/* `conferir(tokens)` (01/01/2027, modules/religar-bling.js): olha o login novo ANTES de ele valer; se reclamar, o que estava guardado fica */
+async function setupBlingWithCode(loja, authCode, conferir) {
   const clientId = loja.bling.clientId;
   const clientSecret = loja.bling.clientSecret;
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
@@ -83,13 +84,14 @@ async function setupBlingWithCode(loja, authCode) {
       'Accept': '1.0',
       'enable-jwt': '1'
     },
-    body: `grant_type=authorization_code&code=${authCode}`
+    body: `grant_type=authorization_code&code=${encodeURIComponent(authCode)}`
   });
 
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new Error(`[${loja.key}] Setup Bling falhou: ${login.motivoDaRecusa(data, response.status)}`);
   const newTokens = login.conferirResposta(data, { prazo: 'expires_in', antigo: null, status: response.status }).tokens;
 
+  if (conferir) await conferir(newTokens);
   saveTokens(loja, newTokens);
   return newTokens;
 }

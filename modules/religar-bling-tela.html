@@ -1,0 +1,41 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Religar o Bling da Shopee</title>
+<style>
+*{box-sizing:border-box}body{font:14px/1.4 system-ui,Arial;margin:0 auto;padding:12px;max-width:640px;color:#1d1d1f;background:#f5f5f7}h1{font-size:18px;margin:0 0 4px}.t{color:#555;font-size:13px;margin:0 0 10px}
+.l{background:#fff;border:1px solid #ddd;border-radius:10px;padding:10px 12px;margin:0 0 10px}.l h2{font-size:15px;margin:0;display:flex;flex-wrap:wrap;gap:2px 8px;align-items:baseline}.l h2 span{font-size:13px}
+.ok{color:#157a3d}.ru{color:#b3261e}.s{color:#666;font-size:12.5px;margin:4px 0 0;overflow-wrap:anywhere}
+.p{margin:8px 0 0}.p>b{display:block;font-weight:600;margin:0 0 4px}.c{display:flex;gap:6px}input{font:inherit;font-size:16px;flex:1;min-width:0;padding:6px 8px;border:1px solid #bbb;border-radius:7px}
+button,a.b{font:inherit;font-weight:600;display:inline-block;padding:7px 12px;border:0;border-radius:7px;background:#1a56c4;color:#fff;text-decoration:none;cursor:pointer}button:disabled{opacity:.5}.d{margin:8px 0 0;font-weight:600}.d:empty{display:none}summary{cursor:pointer;color:#555;font-size:13px;margin:4px 0 0}
+</style></head><body>
+<h1>Religar o Bling das lojas da Shopee</h1>
+<p class="t">Faça uma loja por vez, no navegador em que o Bling <b>dela</b> já está aberto.</p>
+<div id="lojas"></div>
+<script>
+const LOJAS = /*LOJAS*/[], K = new URLSearchParams(location.search).get('k') || '', esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+const quando = (d) => new Date(d).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+const SIT = { ok: ['ok', '✅ ligado'], caiu: ['ru', '❌ desligado'], sem_login: ['ru', '❌ nunca foi ligado'] };
+function passos(l) {
+  return '<div class="p"><b>1. Autorize no Bling</b><a class="b" target="_blank" rel="noopener noreferrer" href="' + esc(l.autorizar) + '">Abrir o Bling da ' + esc(l.nome) + '</a></div>' +
+    '<div class="p"><b>2. Cole aqui o endereço da página que abrir depois</b><div class="c"><input data-l="' + esc(l.key) + '" autocomplete="off" spellcheck="false" placeholder="https://…code=…" aria-label="Endereço da página da ' + esc(l.nome) + '"><button data-l="' + esc(l.key) + '">Religar</button></div>' +
+    '<p class="s">A página pode aparecer em branco ou com erro: é assim mesmo. Copie o endereço inteiro, lá de cima do navegador. Ele vale 1 minuto.</p></div>';
+}
+function card(l) {
+  const s = SIT[l.situacao] || SIT.caiu;
+  return '<section class="l" id="l-' + esc(l.key) + '"><h2>' + esc(l.nome) + ' <span class="' + s[0] + '">' + s[1] + (l.desde ? ' desde ' + quando(l.desde) : '') + '</span></h2>' +
+    (l.situacao === 'ok' ? '<details><summary>Autorizar de novo</summary>' + passos(l) + '</details>' : passos(l)) + '<p class="d" role="alert"></p></section>';
+}
+document.getElementById('lojas').innerHTML = LOJAS.slice().sort((a, b) => (a.situacao === 'ok') - (b.situacao === 'ok')).map(card).join('');
+let ocupado = false;
+async function religar(key) {
+  if (ocupado) return;
+  const sec = document.getElementById('l-' + key), campo = sec.querySelector('input'), b = sec.querySelector('button'), d = sec.querySelector('.d'), diz = (t, c) => { d.textContent = t; d.className = 'd ' + c; };
+  if (!campo.value.trim()) { diz('Cole o endereço da página que abriu depois de autorizar.', 'ru'); campo.focus(); return; }
+  ocupado = true; b.disabled = true; diz('Religando…', '');
+  let j; try { const r = await fetch('/' + key + '/religar-bling', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Key': K }, body: JSON.stringify({ endereco: campo.value }) }); j = await r.json().catch(() => ({ ok: false, erro: 'o servidor respondeu ' + r.status })); } catch (e) { j = { ok: false, erro: 'sem resposta do servidor — veja a situação recarregando a página' }; }
+  ocupado = false; b.disabled = false; campo.value = '';
+  if (!j.ok) return diz('⚠️ ' + j.erro, 'ru');
+  sec.querySelector('h2 span').className = 'ok'; sec.querySelector('h2 span').textContent = '✅ ligado';
+  diz('✅ ' + j.nome + ' religada' + (j.conta ? ' na conta ' + j.conta : '') + '. Os pedidos parados saem sozinhos em até 10 minutos.' + (j.conta ? '' : ' O Bling não disse o nome da conta: confira se este navegador é o da ' + j.nome + '.'), 'ok');
+}
+document.addEventListener('click', (e) => { const b = e.target.closest('button[data-l]'); if (b) religar(b.dataset.l); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('input[data-l]')) religar(e.target.dataset.l); });
+</script></body></html>
