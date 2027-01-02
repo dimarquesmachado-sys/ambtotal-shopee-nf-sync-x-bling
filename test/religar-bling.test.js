@@ -43,8 +43,10 @@ const pedir = (metodo, caminho, corpo, cab) => new Promise((ok) => { const h = O
     const gira = path.join(tmp, 'girassol', 'tokens-bling.json'), ver = async (tk) => { fs.writeFileSync(gira, tk); const j = JSON.parse((await pedir('GET', '/religar-bling/lojas', null, H)).b); return j.lojas.find((l) => l.key === 'girassol'); }; fs.mkdirSync(path.dirname(gira), { recursive: true });
     let g = await ver(JSON.stringify({ access_token: 'a', refresh_token: 'caiu-' + 'q'.repeat(20), expires_at: 1 })); assert.deepStrictEqual([g.situacao, /^\d{4}-/.test(g.desde), /has expired/.test(g.detalhe), JSON.stringify(g).includes('caiu-')], ['caiu', true, true, false]);
     g = await ver(JSON.stringify({ access_token: 'a', refresh_token: 'fora', expires_at: 1 })); assert.deepStrictEqual([g.situacao, /503/.test(g.detalhe)], ['nao_sei', true], 'o Bling fora do ar não é queda do login');
+    g = await ver(JSON.stringify({ access_token: 'a', refresh_token: 'caiu-' + 'q'.repeat(20), expires_at: Date.now() + 36e5 })); assert.strictEqual(g.situacao, 'caiu', 'a queda anotada vale mais que o prazo guardado (Codex)');
     g = await ver('{pela metade'); assert.strictEqual(g.situacao, 'sem_login');
     g = await ver(JSON.stringify({ access_token: 'a', refresh_token: 'bom', expires_at: 1 })); assert.deepStrictEqual([g.situacao, g.desde, JSON.parse(fs.readFileSync(gira, 'utf8')).refresh_token], ['ok', null, RENOVA], 'renovou: ligado de verdade');
+    const n = fs.readFileSync(ANOTA, 'utf8').length; g = await ver(fs.readFileSync(gira, 'utf8')); assert.ok(g.situacao === 'ok' && fs.readFileSync(ANOTA, 'utf8').length === n, 'ligada e no prazo: não gasta renovação');
     fs.rmSync(ANOTA);
     for (const s of ['velho-acesso', 'velho-renova', 'segredo-', CHAVE]) assert.ok(!t.b.includes(s), 'a tela não leva ' + s.slice(0, 6));
     /* a volta do Bling: a página existe, não troca nada e não repete o código */

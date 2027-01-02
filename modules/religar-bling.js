@@ -67,14 +67,16 @@ async function situacao(loja) {
   const base = { key: loja.key, nome: loja.nome, autorizar: AUTORIZAR + '?response_type=code&client_id=' + encodeURIComponent(loja.bling.clientId) + '&state=religar-' + loja.key, desde: null, detalhe: null };
   let t = null; try { t = tokenManager.loadTokens(loja); } catch (e) { /* ilegível: precisa autorizar */ }
   if (!t || !t.refresh_token) return Object.assign(base, { situacao: 'sem_login' });
+  /* o Bling já tinha recusado a renovação: o de acesso guardado pode estar no prazo e não valer mais (Codex, 01/01). Com a queda anotada, a prova é renovar de verdade */
+  const queda = () => login.alertas(loja.key).find((x) => x.qual === 'Bling' && x.tipo === 'renovacao');
   let relogio;
   try {
     /* a tela não espera o prazo inteiro da renovação (90 s): ela segue por trás, e a tela diz que não sabe */
-    await Promise.race([tokenManager.getValidBlingToken(loja), new Promise((ok, nao) => { relogio = setTimeout(() => nao(new Error('o Bling está demorando — abra a tela de novo em um minuto')), ESPERA_MS); })]);
+    await Promise.race([queda() ? tokenManager.refreshBlingToken(loja) : tokenManager.getValidBlingToken(loja), new Promise((ok, nao) => { relogio = setTimeout(() => nao(new Error('o Bling está demorando — abra a tela de novo em um minuto')), ESPERA_MS); })]);
     return Object.assign(base, { situacao: 'ok' });
   }
   catch (e) {
-    const a = login.alertas(loja.key).find((x) => x.qual === 'Bling' && x.tipo === 'renovacao'), m = String((e && e.message) || e);
+    const a = queda(), m = String((e && e.message) || e);
     return Object.assign(base, { situacao: /invalid_grant|expired/i.test(m) ? 'caiu' : 'nao_sei', desde: a ? a.desde : null, detalhe: m.slice(0, 240) });
   } finally { clearTimeout(relogio); }
 }
